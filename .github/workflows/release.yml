@@ -140,6 +140,11 @@ jobs:
       # untouched so hand-written release notes survive a re-run. Only a tag push
       # may claim the "Latest" badge: a dispatch usually backfills an older tag, and
       # creating a release there would otherwise bump it above the real latest.
+      #
+      # Tags with a `-` suffix (e.g. v0.1.2-rc1) are pre-releases, so a test build can
+      # be handed to real hardware without taking over the "Latest" badge from the
+      # last stable release: `prerelease` follows the tag shape, and `make_latest`
+      # additionally requires a stable tag.
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
@@ -149,8 +154,8 @@ jobs:
             dist/waystone-host-*.exe
           fail_on_unmatched_files: true
           draft: false
-          prerelease: false
-          make_latest: ${{ github.event_name == 'push' && 'true' || 'false' }}
+          prerelease: ${{ contains(env.TAG, '-') }}
+          make_latest: ${{ (github.event_name == 'push' && !contains(env.TAG, '-')) && 'true' || 'false' }}
 
       - uses: actions/upload-artifact@v4
         if: always()
