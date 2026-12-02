@@ -514,6 +514,11 @@ struct Driver {
     /// Local address each wildcard-socket peer is reached through, for
     /// platforms that do not report datagram destinations.
     routes: HashMap<SocketAddr, IpAddr>,
+    /// Local host candidate addresses registered with `str0m`. Incoming STUN
+    /// requests whose destination is not in this set (for example, traffic
+    /// routed through a skipped VPN/proxy `utun` interface) would be silently
+    /// dropped by ICE, stalling controlled-side nomination.
+    local_host_addrs: Vec<SocketAddr>,
     bwe_enabled: bool,
     video_bitrate: u32,
     /// Dropped frames, so the warning is logged a bounded number of times.
@@ -605,6 +610,7 @@ impl Driver {
             rtt_ms: None,
             estimated_bitrate: None,
             routes: HashMap::new(),
+            local_host_addrs: Vec::new(),
             bwe_enabled,
             video_bitrate,
             video_drop_logged: 0,
@@ -1029,21 +1035,30 @@ impl Driver {
         local: SocketAddr,
     ) -> Option<SocketAddr> {
         let port = local.port();
-        if let Some(ip) = reported.filter(|ip| !ip.is_unspecified()) {
-            return Some(SocketAddr::new(ip, port));
+        let resolved = if let Some(ip) = reported.filter(|ip| !ip.is_unspecified()) {
+            Some(SocketAddr::new(ip, port))
+        } else if !local.ip().is_unspecified() {
+            Some(local)
+        } else if let Some(ip) = self.routes.get(&from) {
+            Some(SocketAddr::new(*ip, port))
+        } else if let Some(ip) = route_ip(from.ip()) {
+            if self.routes.len() > 256 {
+                self.routes.clear();
+            }
+            self.routes.insert(from, ip);
+            Some(SocketAddr::new(ip, port))
+        } else {
+            None
+        };
+
+        let matched = match_local_host(resolved, from, port, &self.local_host_addrs);
+        if matched != resolved {
+            debug!(
+                "remapping datagram destination {:?} -> {:?} (from {from}) to registered local candidate",
+                resolved, matched
+            );
         }
-        if !local.ip().is_unspecified() {
-            return Some(local);
-        }
-        if let Some(ip) = self.routes.get(&from) {
-            return Some(SocketAddr::new(*ip, port));
-        }
-        let ip = route_ip(from.ip())?;
-        if self.routes.len() > 256 {
-            self.routes.clear();
-        }
-        self.routes.insert(from, ip);
-        Some(SocketAddr::new(ip, port))
+        matched
     }
 
     /// Hands one datagram to the session.
@@ -1182,8 +1197,13 @@ impl Driver {
     }
 
     fn add_local_candidate(&mut self, candidate: Candidate) {
+        let kind = candidate.kind();
+        let addr = candidate.addr();
         let text = candidate.to_sdp_string();
         if self.rtc.add_local_candidate(candidate).is_some() {
+            if kind == CandidateKind::Host && !self.local_host_addrs.contains(&addr) {
+                self.local_host_addrs.push(addr);
+            }
             (self.config.sink)(Event::LocalCandidate(text));
         }
     }
@@ -1906,6 +1926,29 @@ async fn wait_mapping(
     }
 }
 
+/// Maps a resolved datagram destination onto a registered local host candidate
+/// on the same socket so `str0m` never drops incoming STUN binding requests
+/// that arrived via a skipped tunnel/VPN interface or a route mismatch.
+fn match_local_host(
+    resolved: Option<SocketAddr>,
+    from: SocketAddr,
+    port: u16,
+    local_hosts: &[SocketAddr],
+) -> Option<SocketAddr> {
+    if let Some(addr) = resolved {
+        if local_hosts.contains(&addr) {
+            return Some(addr);
+        }
+    }
+    let same_socket = |addr: &&SocketAddr| addr.port() == port && addr.is_ipv4() == from.is_ipv4();
+    local_hosts
+        .iter()
+        .find(|addr| same_socket(addr) && !addr.ip().is_loopback())
+        .or_else(|| local_hosts.iter().find(same_socket))
+        .copied()
+        .or(resolved)
+}
+
 /// Read errors caused by an earlier send rather than a broken socket.
 fn is_transient(error: &std::io::Error) -> bool {
     matches!(
@@ -1965,5 +2008,33 @@ mod tests {
         assert!(is_tunnel("awdl0"));
         assert!(!is_tunnel("en0"));
         assert!(!is_tunnel("bridge100"));
+    }
+
+    #[test]
+    fn unknown_destination_remaps_to_registered_local_host() {
+        let host: SocketAddr = "10.225.184.226:51568".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:51568".parse().unwrap();
+        let tunnel: SocketAddr = "198.18.0.1:51568".parse().unwrap();
+        let peer: SocketAddr = "111.229.126.86:3514".parse().unwrap();
+        let hosts = vec![loopback, host];
+
+        // Exact match is preserved.
+        assert_eq!(
+            match_local_host(Some(host), peer, 51568, &hosts),
+            Some(host)
+        );
+        // Packet arriving on a skipped VPN/tunnel interface remaps to the
+        // non-loopback host candidate on the same socket.
+        assert_eq!(
+            match_local_host(Some(tunnel), peer, 51568, &hosts),
+            Some(host)
+        );
+        // Unresolved route also falls back to the registered host candidate.
+        assert_eq!(match_local_host(None, peer, 51568, &hosts), Some(host));
+        // Relay-only mode (no host candidates) leaves the destination alone.
+        assert_eq!(
+            match_local_host(Some(tunnel), peer, 51568, &[]),
+            Some(tunnel)
+        );
     }
 }

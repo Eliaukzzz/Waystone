@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource, IDXGISurface1,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::{BitBlt, DeleteObject, GetDC, ReleaseDC, SRCCOPY};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -55,6 +55,10 @@ pub enum StepStatus {
     RespawnThread,
 }
 
+/// If DXGI Desktop Duplication has not delivered an initial frame within this
+/// window (for example on a completely static desktop), seed the canvas once
+/// with a GDI snapshot so the stream produces its first keyframe immediately.
+const INITIAL_GDI_FALLBACK_AFTER: Duration = Duration::from_millis(100);
 /// Re-encode the last picture this often once the desktop is still.
 const KEEPALIVE: Duration = Duration::from_millis(200);
 /// How long the desktop must be still before keepalive starts.
@@ -336,9 +340,13 @@ impl Pipeline {
         match unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
             Ok(()) => {}
             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                // If the cursor moved without DXGI reporting a mouse update
-                // (e.g. injected move on a static desktop), re-composite it.
-                self.refresh_cursor_if_moved();
+                if !self.has_picture && self.last_change.elapsed() >= INITIAL_GDI_FALLBACK_AFTER {
+                    self.seed_initial_frame();
+                } else {
+                    // If the cursor moved without DXGI reporting a mouse update
+                    // (e.g. injected move on a static desktop), re-composite it.
+                    self.refresh_cursor_if_moved();
+                }
                 return Ok(());
             }
             Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => bail!("access lost"),
@@ -394,6 +402,23 @@ impl Pipeline {
         }
         self.composite_canvas();
         Ok(())
+    }
+
+    fn seed_initial_frame(&mut self) {
+        let Some(origin) = self.duplication.as_ref().map(|d| d.origin) else {
+            return;
+        };
+        let Some(canvas) = self.canvas.as_ref() else {
+            return;
+        };
+        if canvas.capture_gdi_snapshot(&self.context, origin) {
+            info!("seeded initial static desktop frame via GDI");
+            self.has_picture = true;
+            self.composite_canvas();
+        } else {
+            // Back off so we do not spam GDI calls on desktops that disallow it.
+            self.last_change = Instant::now();
+        }
     }
 
     fn refresh_cursor_if_moved(&mut self) {
@@ -580,6 +605,42 @@ impl Canvas {
             cursor_logged: false,
             cursor_error_logged: false,
         })
+    }
+
+    /// Copies the current desktop into `desktop` via GDI so a completely static
+    /// screen produces an initial frame without waiting for DXGI damage.
+    fn capture_gdi_snapshot(&self, context: &ID3D11DeviceContext, origin: (i32, i32)) -> bool {
+        let Ok(surface) = self.gdi.cast::<IDXGISurface1>() else {
+            return false;
+        };
+        let Ok(dst_dc) = (unsafe { surface.GetDC(true) }) else {
+            return false;
+        };
+        let src_dc = unsafe { GetDC(None) };
+        let ok = if !src_dc.is_invalid() {
+            let blt = unsafe {
+                BitBlt(
+                    dst_dc,
+                    0,
+                    0,
+                    self.size.0 as i32,
+                    self.size.1 as i32,
+                    Some(src_dc),
+                    origin.0,
+                    origin.1,
+                    SRCCOPY,
+                )
+            };
+            unsafe { ReleaseDC(None, src_dc) };
+            blt.is_ok()
+        } else {
+            false
+        };
+        let _ = unsafe { surface.ReleaseDC(None) };
+        if ok {
+            unsafe { context.CopyResource(&self.desktop, &self.gdi) };
+        }
+        ok
     }
 
     fn draw_cursor(
