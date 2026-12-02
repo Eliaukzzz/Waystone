@@ -555,7 +555,7 @@ impl App {
         if !link.starts_with("waystone://pair") {
             self.notify(
                 "剪贴板里没有配对链接",
-                "在服务端面板为这台电脑（被控端）生成配对链接，复制后再试。",
+                "通过服务端命令行（waystoned invite / pair）生成配对链接，复制后再试。",
                 true,
             );
             return;
@@ -762,11 +762,16 @@ impl App {
                 item::MUTE,
                 w!("串流时静音本机扬声器"),
             );
+            let autostart_label = if self.mode == Mode::Standalone {
+                w!("开机自动启动")
+            } else {
+                w!("登录 Windows 时显示托盘图标")
+            };
             let _ = AppendMenuW(
                 menu,
                 toggle(autostart_enabled()),
                 item::AUTOSTART,
-                w!("登录 Windows 时显示托盘图标"),
+                autostart_label,
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             match self.mode {
