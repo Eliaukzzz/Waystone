@@ -3155,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-host"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3184,7 +3184,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-proto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3195,7 +3195,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-rtc"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "crab_nat",
@@ -3218,7 +3218,7 @@ dependencies = [
 
 [[package]]
 name = "waystone-setup"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "waystone-proto",
@@ -3228,7 +3228,7 @@ dependencies = [
 
 [[package]]
 name = "waystoned"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
