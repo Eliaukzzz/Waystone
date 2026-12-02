@@ -649,6 +649,7 @@ async fn serve(args: Args) -> Result<()> {
     let state = AppState {
         hub,
         endpoint: advertised.endpoint.clone(),
+        limiter: waystoned::ratelimit::RateLimiter::default(),
     };
 
     let tls = waystoned::tls::config(&instance).await?;

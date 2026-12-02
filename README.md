@@ -13,9 +13,11 @@ developer documentation — is English.
   dual-stack IPv4/IPv6 ICE, UPnP/NAT-PMP/PCP port mapping, embedded TURN relay
   fallback, and **NAT3↔NAT4 birthday-attack UDP hole punching** that seamlessly
   upgrades relayed sessions to direct P2P on symmetric corporate Wi-Fi and 5G.
-- **Self-hosted all-in-one server (`waystoned`)**: Single binary serving the
-  HTTPS admin panel, Ed25519-authenticated WSS signaling, one-shot QR pairing
-  tokens, and an embedded TURN relay with configurable relay bitrate ceiling.
+- **Self-hosted all-in-one server (`waystoned`)**: Single binary serving
+  multi-tenant Ed25519-authenticated WSS signaling (`/ws` only, no web UI),
+  shareable invite & one-shot QR pairing links via local CLI (`control.sock`),
+  pre-auth rate limiting, and an embedded TURN relay with configurable relay
+  bitrate ceiling.
 - **macOS & Windows hosts (`waystone-host`)**:
   - **macOS**: ScreenCaptureKit + VideoToolbox (HEVC/H.264) + AudioToolbox Opus
     + `CGEvent` injection.
@@ -36,7 +38,7 @@ developer documentation — is English.
 ```
 crates/waystone-proto   Wire protocol shared by every component
 crates/waystone-rtc     str0m engine, STUN/TURN, port mapping, NAT3-NAT4 punch, C ABI
-crates/waystoned        All-in-one daemon: admin panel, WSS signaling, embedded TURN
+crates/waystoned        All-in-one daemon: multi-tenant WSS signaling, CLI admin, embedded TURN
 host/waystone-host      Host agent for macOS and Windows (tray + Session 0 service)
 client-ios              Native iOS controller (SwiftUI + VideoToolbox + Metal)
 client-android          Native Android controller (Jetpack Compose + MediaCodec + JNI)
@@ -48,7 +50,7 @@ client-android          Native Android controller (Jetpack Compose + MediaCodec 
 | --- | --- |
 | `waystone-proto` | Done — device identity, pairing URI, JSON signaling, binary input frames, live resolution/fps controls |
 | `waystone-rtc` | Done — `str0m` session, IPv4/IPv6 ICE, UPnP/PCP/NAT-PMP, embedded TURN client, NAT3↔NAT4 birthday punch |
-| `waystoned` | Done — HTTPS admin panel, WSS signaling, SQLite store, embedded TURN server |
+| `waystoned` | Done — multi-tenant WSS signaling (`/ws` only), CLI + `control.sock` admin, pre-auth rate limiting, SQLite store, embedded TURN server |
 | `host/waystone-host` | Done — macOS & Windows (DXGI, GPU HDR→SDR, Media Foundation HEVC/H.264, tray, Session 0 service) |
 | `client-ios` | Done — SwiftUI console UI, VideoToolbox/Metal, touch/trackpad/hotkeys, live path/resolution/fps controls |
 | `client-android` | Implemented — Jetpack Compose console UI matching iOS, MediaCodec H.265/H.264 + Opus, CameraX/ZXing QR, JNI `waystone-rtc` |

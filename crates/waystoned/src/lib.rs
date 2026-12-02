@@ -19,6 +19,7 @@ pub mod hub;
 pub mod instance;
 pub mod lan;
 pub mod pairing;
+pub mod ratelimit;
 pub mod store;
 pub mod tls;
 pub mod turnserver;

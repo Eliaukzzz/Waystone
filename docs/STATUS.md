@@ -130,7 +130,7 @@ xcodebuild -scheme Waystone -destination 'platform=iOS Simulator,name=<模拟器
 - macOS 被控端只有 CLI，没有 `.app` 打包和 LaunchAgent。
 - 没有 CI。
 - 日志只输出到 stderr，不落盘，也不轮转。
-- 旧版本用 SHA-256 存的管理员口令无法登录，需要清空 `admin_token_hash` 后重新认领，没有迁移脚本。
+- Web 管理后台已彻底移除，改为纯 CLI + 本地 `0600` `control.sock` 管理，并支持多租户隔离与 `/ws` 认证前限流。
 
 ### 之后的阶段（设计文档第 7 节）
 

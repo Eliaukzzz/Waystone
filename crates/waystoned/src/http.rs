@@ -4,11 +4,14 @@
 //! HTTP management API. All administration happens locally via the `waystoned`
 //! CLI and its private Unix control socket.
 //!
-//! `/ws` is authenticated by Ed25519 device signatures. Native clients send no
+//! `/ws` is authenticated by Ed25519 device signatures and guarded by per-IP
+//! pre-auth rate limiting and pending-connection caps. Native clients send no
 //! `Origin`; browser pages from foreign origins are refused up front.
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
@@ -25,6 +28,7 @@ use tracing::{debug, warn};
 use waystone_proto::signal::{ClientMessage, ServerMessage};
 
 use crate::hub::{Connection, ConnectionState, Hub, OUTBOX_CAPACITY};
+use crate::ratelimit::{PendingGuard, RateLimiter, RejectReason};
 
 /// Time a new socket has to authenticate (or pair, which extends it once).
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +46,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct AppState {
     pub hub: Hub,
     pub endpoint: String,
+    pub limiter: RateLimiter,
 }
 
 /// Builds the signaling-only router served on `TCP 8443`.
@@ -92,6 +97,7 @@ pub fn origin_allowed(headers: &HeaderMap, uri: &Uri, endpoint: &str) -> bool {
 /// Upgrades a connection to the WSS signaling channel.
 async fn signaling(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     uri: Uri,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -100,26 +106,61 @@ async fn signaling(
     if !origin_allowed(&headers, &uri, &state.endpoint) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let ip = peer_addr.ip();
+    let pending_guard = match state.limiter.try_acquire_pending(ip) {
+        Ok(guard) => guard,
+        Err(RejectReason::Banned { retry_after_secs }) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after_secs.to_string())],
+            )
+                .into_response();
+        }
+        Err(RejectReason::TooManyPending) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "5".to_string())],
+            )
+                .into_response();
+        }
+    };
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade,
         Err(rejection) => return rejection.into_response(),
     };
+    let limiter = state.limiter.clone();
     upgrade
         .max_message_size(MAX_MESSAGE_SIZE)
         .max_frame_size(MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| handle_socket(socket, state.hub))
+        .on_upgrade(move |socket| handle_socket(socket, state.hub, limiter, ip, pending_guard))
 }
 
-async fn handle_socket(mut socket: WebSocket, hub: Hub) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    hub: Hub,
+    limiter: RateLimiter,
+    ip: IpAddr,
+    pending_guard: PendingGuard,
+) {
     let (outbox, mut queue) = mpsc::channel::<ServerMessage>(OUTBOX_CAPACITY);
     let kick = CancellationToken::new();
     let connection_id = hub.connect(Connection {
         outbox,
         kick: kick.clone(),
     });
-    let reason = run_socket(&mut socket, &hub, connection_id, &kick, &mut queue).await;
+    let reason = run_socket(
+        &mut socket,
+        &hub,
+        &limiter,
+        ip,
+        pending_guard,
+        connection_id,
+        &kick,
+        &mut queue,
+    )
+    .await;
     hub.disconnect(connection_id);
-    debug!("signaling connection {connection_id} closed: {reason}");
+    debug!("signaling connection {connection_id} ({ip}) closed: {reason}");
     let _ = tokio::time::timeout(
         SEND_TIMEOUT,
         socket.send(Message::Close(Some(CloseFrame {
@@ -131,9 +172,13 @@ async fn handle_socket(mut socket: WebSocket, hub: Hub) {
 }
 
 /// Drives one socket until it should close; returns the close reason.
+#[allow(clippy::too_many_arguments)]
 async fn run_socket(
     socket: &mut WebSocket,
     hub: &Hub,
+    limiter: &RateLimiter,
+    ip: IpAddr,
+    pending_guard: PendingGuard,
     connection_id: u64,
     kick: &CancellationToken,
     queue: &mut mpsc::Receiver<ServerMessage>,
@@ -144,6 +189,7 @@ async fn run_socket(
 
     let auth_deadline = tokio::time::sleep(AUTH_TIMEOUT);
     tokio::pin!(auth_deadline);
+    let mut pending_guard = Some(pending_guard);
     let mut authenticated = false;
     let mut extended = false;
 
@@ -165,13 +211,19 @@ async fn run_socket(
             }
             _ = &mut auth_deadline, if !authenticated => {
                 match hub.connection_state(connection_id) {
-                    ConnectionState::Authenticated => authenticated = true,
+                    ConnectionState::Authenticated => {
+                        authenticated = true;
+                        if let Some(guard) = pending_guard.take() {
+                            guard.mark_authenticated();
+                        }
+                    }
                     ConnectionState::Pending { paired: true } if !extended => {
                         // Pairing succeeded; give the same socket time to log in.
                         extended = true;
                         auth_deadline.as_mut().reset(Instant::now() + AUTH_TIMEOUT);
                     }
                     _ => {
+                        limiter.record_failure(ip);
                         let _ = send(socket, &ServerMessage::Error {
                             message: "authentication timed out".into(),
                         }).await;
@@ -194,13 +246,53 @@ async fn run_socket(
                 last_received = Instant::now();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        let reply = match ClientMessage::from_json(&text) {
+                        let parsed = ClientMessage::from_json(&text);
+                        let kind = parsed.as_ref().ok().map(|msg| match msg {
+                            ClientMessage::PairRequest { .. } => HandshakeKind::Pair,
+                            ClientMessage::Auth { .. } => HandshakeKind::Auth,
+                            _ => HandshakeKind::Other,
+                        });
+                        let reply = match parsed {
                             Ok(message) => dispatch(hub, connection_id, message).await,
                             Err(error) => {
                                 debug!("bad client message: {error}");
+                                if !authenticated && limiter.record_failure(ip) {
+                                    return "rate limited";
+                                }
                                 Some(format!("malformed message: {error}"))
                             }
                         };
+                        if let Some(kind) = kind {
+                            if !authenticated {
+                                match (kind, hub.connection_state(connection_id)) {
+                                    (HandshakeKind::Auth, ConnectionState::Authenticated) => {
+                                        authenticated = true;
+                                        if let Some(guard) = pending_guard.take() {
+                                            guard.mark_authenticated();
+                                        }
+                                    }
+                                    (HandshakeKind::Auth, _) => {
+                                        limiter.record_failure(ip);
+                                    }
+                                    (
+                                        HandshakeKind::Pair,
+                                        ConnectionState::Pending { paired: true },
+                                    ) => {}
+                                    (HandshakeKind::Pair, _) => {
+                                        if limiter.record_failure(ip) {
+                                            // Flush PairRejected before closing.
+                                            while let Ok(message) = queue.try_recv() {
+                                                if send(socket, &message).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            return "rate limited";
+                                        }
+                                    }
+                                    (HandshakeKind::Other, _) => {}
+                                }
+                            }
+                        }
                         if let Some(message) = reply {
                             if send(socket, &ServerMessage::Error { message }).await.is_err() {
                                 return "send failed";
@@ -216,6 +308,9 @@ async fn run_socket(
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {
+                        if !authenticated && limiter.record_failure(ip) {
+                            return "rate limited";
+                        }
                         let _ = send(socket, &ServerMessage::Error {
                             message: "binary frames are not supported".into(),
                         }).await;
@@ -238,6 +333,13 @@ async fn run_socket(
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum HandshakeKind {
+    Pair,
+    Auth,
+    Other,
 }
 
 /// Runs one client message through the hub; returns an error text for the client.

@@ -92,6 +92,7 @@ impl TestServer {
         let state = AppState {
             hub,
             endpoint: endpoint.clone(),
+            limiter: waystoned::ratelimit::RateLimiter::default(),
         };
 
         let tls = waystoned::tls::config(&instance).await.unwrap();
@@ -881,4 +882,66 @@ async fn multi_tenant_invite_isolation_and_user_removal() {
         .connected
         .values()
         .all(|presence| presence.tenant == "bob"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn brute_force_pairing_is_rate_limited_with_429() {
+    let _guard = test_lock();
+    let server = TestServer::start().await;
+
+    let attacker = Client::new("Scanner", Platform::Other);
+    let (mut tx, mut rx) = server.connect().await;
+    let _ = next_message(&mut rx).await; // Challenge
+
+    // Spam 10 bad pairing tokens over one socket; the 10th triggers a ban and closes it.
+    for i in 0..10 {
+        tx.send(tokio_tungstenite::tungstenite::Message::Text(
+            ClientMessage::PairRequest {
+                token: format!("bad-token-{i:022}"),
+                device: attacker.info.clone(),
+            }
+            .to_json()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let reply = next_message(&mut rx).await;
+        assert!(
+            matches!(reply, ServerMessage::PairRejected { .. }),
+            "expected PairRejected on attempt {i}, got {reply:?}"
+        );
+    }
+
+    // The server closes the offending socket once banned.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.next().await {
+                None | Some(Err(_)) => break,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "banned socket must be closed");
+
+    // Subsequent /ws attempts from the same IP are refused with 429 + Retry-After.
+    let response = server
+        .http(
+            "GET",
+            "/ws",
+            &[
+                ("Upgrade", "websocket"),
+                ("Connection", "Upgrade"),
+                ("Sec-WebSocket-Version", "13"),
+                ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+            ],
+            "",
+        )
+        .await;
+    assert_eq!(response.status, 429);
+    assert!(
+        response.headers.iter().any(|(k, _)| k == "retry-after"),
+        "429 response must include Retry-After header"
+    );
 }

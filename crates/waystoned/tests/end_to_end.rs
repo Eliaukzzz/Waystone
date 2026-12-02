@@ -87,6 +87,7 @@ impl TestServer {
         let state = AppState {
             hub: Hub::new(instance.server_id.clone(), store.clone()).unwrap(),
             endpoint: format!("127.0.0.1:{}", addr.port()),
+            limiter: waystoned::ratelimit::RateLimiter::default(),
         };
 
         let tls = waystoned::tls::config(&instance).await.unwrap();
