@@ -15,6 +15,8 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use waystone_proto::VideoCodec;
 
@@ -290,12 +292,15 @@ impl WorkerToService {
             WorkerToService::CaptureFailed(message) => {
                 write_raw_frame(writer, tag::CAPTURE_FAILED, message.as_bytes()).await
             }
-            // Write header + micros + payload directly without allocating a combined buffer.
+            // Write the standard 5-byte frame header followed by micros and data
+            // without allocating a combined buffer.
             WorkerToService::VideoFrame { micros, data } => {
-                write_media_frame(writer, tag::VIDEO_FRAME, *micros, data).await
+                let ts = micros.to_le_bytes();
+                write_frame_parts(writer, tag::VIDEO_FRAME, &[&ts, data]).await
             }
             WorkerToService::AudioPacket { micros, data } => {
-                write_media_frame(writer, tag::AUDIO_PACKET, *micros, data).await
+                let ts = micros.to_le_bytes();
+                write_frame_parts(writer, tag::AUDIO_PACKET, &[&ts, data]).await
             }
             WorkerToService::Ack { op, ok, message } => {
                 let mut payload = Vec::with_capacity(2 + message.len());
@@ -367,48 +372,68 @@ impl WorkerToService {
     }
 }
 
+/// Spawns a dedicated reader task that owns `reader` and forwards decoded
+/// [`WorkerToService`] messages over a bounded channel.
+///
+/// Reading frames in a dedicated task guarantees that `read_exact` is never
+/// cancelled mid-frame by a `tokio::select!` branch in the supervisor loop;
+/// callers can safely select on [`mpsc::Receiver::recv`].
+pub fn spawn_worker_reader<R>(
+    mut reader: R,
+    capacity: usize,
+) -> (mpsc::Receiver<Result<WorkerToService>>, JoinHandle<()>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(capacity.max(1));
+    let handle = tokio::spawn(async move {
+        loop {
+            match WorkerToService::read_from(&mut reader).await {
+                Ok(msg) => {
+                    if tx.send(Ok(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    break;
+                }
+            }
+        }
+    });
+    (rx, handle)
+}
+
 async fn write_raw_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     kind: u8,
     payload: &[u8],
 ) -> Result<()> {
-    ensure!(
-        payload.len() <= MAX_WORKER_FRAME,
-        "frame too large ({} bytes)",
-        payload.len()
-    );
-    let mut header = [0u8; 5];
-    header[0] = kind;
-    header[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    writer.write_all(&header).await?;
-    if !payload.is_empty() {
-        writer.write_all(payload).await?;
-    }
-    writer.flush().await?;
-    Ok(())
+    write_frame_parts(writer, kind, &[payload]).await
 }
 
-async fn write_media_frame<W: AsyncWrite + Unpin>(
+/// Writes a single worker IPC frame using the unified 5-byte header
+/// (`kind: u8`, `len: u32 LE`) followed by all payload slices in order.
+async fn write_frame_parts<W: AsyncWrite + Unpin>(
     writer: &mut W,
     kind: u8,
-    micros: u64,
-    data: &[u8],
+    parts: &[&[u8]],
 ) -> Result<()> {
-    let total = data
-        .len()
-        .checked_add(8)
-        .ok_or_else(|| anyhow!("media frame length overflow"))?;
-    ensure!(
-        total <= MAX_WORKER_FRAME,
-        "media frame too large ({total} bytes)"
-    );
-    let mut header = [0u8; 13];
+    let mut total: usize = 0;
+    for part in parts {
+        total = total
+            .checked_add(part.len())
+            .ok_or_else(|| anyhow!("IPC frame length overflow"))?;
+    }
+    ensure!(total <= MAX_WORKER_FRAME, "frame too large ({total} bytes)");
+    let mut header = [0u8; 5];
     header[0] = kind;
     header[1..5].copy_from_slice(&(total as u32).to_le_bytes());
-    header[5..13].copy_from_slice(&micros.to_le_bytes());
     writer.write_all(&header).await?;
-    if !data.is_empty() {
-        writer.write_all(data).await?;
+    for part in parts {
+        if !part.is_empty() {
+            writer.write_all(part).await?;
+        }
     }
     writer.flush().await?;
     Ok(())
@@ -707,6 +732,57 @@ mod tests {
             assert_eq!(got, want);
         }
         write_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_reader_is_cancel_safe_under_select_contention() {
+        // Use a tiny duplex buffer so large media frames split across multiple
+        // writes/reads, while a fast ticker constantly cancels the select loop.
+        let (mut writer, reader) = tokio::io::duplex(37);
+        let (mut incoming, reader_task) = spawn_worker_reader(reader, 8);
+
+        let expected: Vec<WorkerToService> = (0..40)
+            .map(|i| {
+                if i == 0 {
+                    WorkerToService::CaptureStarted
+                } else if i % 5 == 0 {
+                    WorkerToService::Ack {
+                        op: AckOp::SetMute,
+                        ok: true,
+                        message: format!("ack-{i}"),
+                    }
+                } else {
+                    WorkerToService::VideoFrame {
+                        micros: i * 16_667,
+                        data: vec![(i as u8).wrapping_mul(31); 256 + (i as usize * 17)],
+                    }
+                }
+            })
+            .collect();
+
+        let to_send = expected.clone();
+        let write_task = tokio::spawn(async move {
+            for msg in to_send {
+                msg.write_to(&mut writer).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+
+        let mut received = Vec::with_capacity(expected.len());
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(1));
+        while received.len() < expected.len() {
+            tokio::select! {
+                _ = tick.tick() => {}
+                msg = incoming.recv() => {
+                    let msg = msg.expect("reader closed early").expect("frame decode failed");
+                    received.push(msg);
+                }
+            }
+        }
+
+        write_task.await.unwrap();
+        reader_task.abort();
+        assert_eq!(received, expected);
     }
 
     #[tokio::test]

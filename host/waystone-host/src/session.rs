@@ -35,6 +35,9 @@ use crate::platform::{self, Capture, SpeakerMute};
 /// How long the media path may stay down before the session is given up
 /// (design doc 4.5, condition 2).
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(10);
+/// How long a newly accepted session may go without producing its first video
+/// frame before the host gives up and releases the session.
+pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// Keyframe requests closer together than this are merged: Connected,
 /// MediaReady and a PLI tend to arrive within milliseconds, and each forced
 /// IDR is a 100-200 KB burst.
@@ -110,6 +113,8 @@ pub struct Session {
     offer_applied: bool,
     early_candidates: Vec<String>,
     relayed: bool,
+    started_at: Instant,
+    connected_once: bool,
     down_since: Option<Instant>,
     last_keyframe: Option<Instant>,
     keyframe_owed: bool,
@@ -222,6 +227,8 @@ impl Session {
             offer_applied: false,
             early_candidates: Vec::new(),
             relayed: false,
+            started_at: Instant::now(),
+            connected_once: false,
             down_since: None,
             last_keyframe: None,
             keyframe_owed: false,
@@ -351,14 +358,8 @@ impl Session {
                             }
                         }
                         _ = tick.tick() => {
-                            if let Some(since) = self.down_since {
-                                if since.elapsed() > RECONNECT_WINDOW {
-                                    warn!("media path down for {:?}, giving up", since.elapsed());
-                                    return Outcome::End(ByeReason::NetworkTimeout);
-                                }
-                            }
-                            if self.keyframe_owed {
-                                self.request_keyframe();
+                            if let Some(outcome) = self.check_timers() {
+                                return outcome;
                             }
                         }
                     }
@@ -407,14 +408,8 @@ impl Session {
                             return Outcome::End(ByeReason::HostError);
                         }
                         _ = tick.tick() => {
-                            if let Some(since) = self.down_since {
-                                if since.elapsed() > RECONNECT_WINDOW {
-                                    warn!("media path down for {:?}, giving up", since.elapsed());
-                                    return Outcome::End(ByeReason::NetworkTimeout);
-                                }
-                            }
-                            if self.keyframe_owed {
-                                self.request_keyframe();
+                            if let Some(outcome) = self.check_timers() {
+                                return outcome;
                             }
                         }
                     }
@@ -434,6 +429,7 @@ impl Session {
                 }))
             }
             Event::Connected => {
+                self.connected_once = true;
                 if self.down_since.take().is_some() {
                     info!("media path recovered");
                 } else {
@@ -688,11 +684,61 @@ impl Session {
         }
     }
 
+    fn check_timers(&mut self) -> Option<Outcome> {
+        if let Some(since) = self.down_since {
+            if since.elapsed() > RECONNECT_WINDOW {
+                warn!("media path down for {:?}, giving up", since.elapsed());
+                return Some(Outcome::End(ByeReason::NetworkTimeout));
+            }
+        }
+        let (video_frames, _) = self.sink.counts();
+        if let Some(reason) = startup_watchdog(
+            self.started_at,
+            self.connected_once,
+            self.capture_is_running(),
+            video_frames,
+            Instant::now(),
+        ) {
+            warn!(
+                "no video frames produced after {:?} (connected={}, capturing={}), ending session: {:?}",
+                self.started_at.elapsed(),
+                self.connected_once,
+                self.capture_is_running(),
+                reason
+            );
+            return Some(Outcome::End(reason));
+        }
+        if self.keyframe_owed {
+            self.request_keyframe();
+        }
+        None
+    }
+
     fn bitrate(&self) -> u32 {
         match (self.relayed, self.relay_ceiling) {
             (true, Some(ceiling)) if ceiling > 0 => self.plan.bitrate.min(ceiling),
             _ => self.plan.bitrate,
         }
+    }
+}
+
+fn startup_watchdog(
+    started_at: Instant,
+    connected_once: bool,
+    capture_running: bool,
+    video_frames: u64,
+    now: Instant,
+) -> Option<ByeReason> {
+    if video_frames > 0 {
+        return None;
+    }
+    if now.saturating_duration_since(started_at) <= FIRST_FRAME_TIMEOUT {
+        return None;
+    }
+    if capture_running || connected_once {
+        Some(ByeReason::HostError)
+    } else {
+        Some(ByeReason::NetworkTimeout)
     }
 }
 
@@ -702,4 +748,46 @@ fn resolve(authority: &str) -> Option<SocketAddr> {
         .ok()?
         .find(SocketAddr::is_ipv4)
         .or_else(|| authority.to_socket_addrs().ok()?.next())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_watchdog_allows_grace_period_and_active_media() {
+        let start = Instant::now();
+        assert_eq!(
+            startup_watchdog(start, false, false, 0, start + FIRST_FRAME_TIMEOUT),
+            None
+        );
+        assert_eq!(
+            startup_watchdog(
+                start,
+                true,
+                true,
+                1,
+                start + FIRST_FRAME_TIMEOUT + Duration::from_secs(60)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn startup_watchdog_ends_stalled_session_with_diagnostic_reason() {
+        let start = Instant::now();
+        let expired = start + FIRST_FRAME_TIMEOUT + Duration::from_millis(1);
+        assert_eq!(
+            startup_watchdog(start, false, false, 0, expired),
+            Some(ByeReason::NetworkTimeout)
+        );
+        assert_eq!(
+            startup_watchdog(start, true, false, 0, expired),
+            Some(ByeReason::HostError)
+        );
+        assert_eq!(
+            startup_watchdog(start, false, true, 0, expired),
+            Some(ByeReason::HostError)
+        );
+    }
 }

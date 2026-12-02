@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::io::{ReadHalf, WriteHalf};
+use tokio::io::WriteHalf;
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, PipeMode, ServerOptions,
 };
@@ -34,11 +34,12 @@ use super::system::{self, SpeakerMute};
 use crate::capture::{FrameSink, MediaKind};
 use crate::display::Display;
 use crate::input::Injector;
-use crate::ipc::{worker_pipe_name, AckOp, ServiceToWorker, WorkerToService};
+use crate::ipc::{spawn_worker_reader, worker_pipe_name, AckOp, ServiceToWorker, WorkerToService};
 use crate::plan::StreamPlan;
 
 const PIPE_BUFFER_BYTES: u32 = 512 * 1024;
 const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CAPTURE_START_TIMEOUT: Duration = Duration::from_secs(5);
 const ROLLBACK_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const MEDIA_CHANNEL_CAPACITY: usize = 48;
 
@@ -402,8 +403,14 @@ impl WorkerSession {
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("console worker is no longer running"))?;
-        reply_rx
+        tokio::time::timeout(CAPTURE_START_TIMEOUT, reply_rx)
             .await
+            .map_err(|_| {
+                anyhow!(
+                    "timed out waiting {:?} for console worker to start capture",
+                    CAPTURE_START_TIMEOUT
+                )
+            })?
             .map_err(|_| anyhow!("console worker stopped while starting capture"))?
     }
 
@@ -520,7 +527,8 @@ impl WorkerInputSender {
 struct ConnectedWorker {
     child: ChildProcess,
     display: Display,
-    reader: ReadHalf<NamedPipeServer>,
+    incoming: mpsc::Receiver<Result<WorkerToService>>,
+    reader_task: tokio::task::JoinHandle<()>,
     writer: WriteHalf<NamedPipeServer>,
 }
 
@@ -573,10 +581,13 @@ async fn spawn_and_handshake(exe: &Path, state_dir: &Path) -> Result<ConnectedWo
         h
     );
 
+    let (incoming, reader_task) = spawn_worker_reader(reader, MEDIA_CHANNEL_CAPACITY);
+
     Ok(ConnectedWorker {
         child,
         display,
-        reader,
+        incoming,
+        reader_task,
         writer,
     })
 }
@@ -701,30 +712,30 @@ async fn supervisor_loop(
                     break;
                 }
             },
-            incoming = WorkerToService::read_from(&mut worker.reader) => match incoming {
-                Ok(WorkerToService::VideoFrame { micros, data }) => {
+            incoming = worker.incoming.recv() => match incoming {
+                Some(Ok(WorkerToService::VideoFrame { micros, data })) => {
                     if let Some(sink) = &sink {
                         sink.deliver(MediaKind::Video, &data, micros);
                     }
                 }
-                Ok(WorkerToService::AudioPacket { micros, data }) => {
+                Some(Ok(WorkerToService::AudioPacket { micros, data })) => {
                     if let Some(sink) = &sink {
                         sink.deliver(MediaKind::Audio, &data, micros);
                     }
                 }
-                Ok(WorkerToService::CaptureStarted) => {
+                Some(Ok(WorkerToService::CaptureStarted)) => {
                     if let Some(tx) = pending_start.take() {
                         let _ = tx.send(Ok(()));
                     }
                 }
-                Ok(WorkerToService::CaptureFailed(message)) => {
+                Some(Ok(WorkerToService::CaptureFailed(message))) => {
                     if let Some(tx) = pending_start.take() {
                         let _ = tx.send(Err(anyhow!("{message}")));
                     } else {
                         warn!("worker capture failed: {message}");
                     }
                 }
-                Ok(WorkerToService::Ack { op, ok, message }) => {
+                Some(Ok(WorkerToService::Ack { op, ok, message })) => {
                     if !ok {
                         warn!("worker ack {op:?} failed: {message}");
                     }
@@ -734,11 +745,11 @@ async fn supervisor_loop(
                         }
                     }
                 }
-                Ok(WorkerToService::DesktopSwitched { desktop }) => {
+                Some(Ok(WorkerToService::DesktopSwitched { desktop })) => {
                     info!("console desktop switched to {desktop}");
                 }
-                Ok(WorkerToService::Hello { .. }) => {}
-                Err(error) => {
+                Some(Ok(WorkerToService::Hello { .. })) => {}
+                Some(Err(error)) => {
                     warn!("console worker disconnected: {error:#}");
                     if !try_recover_on_session_change(
                         &mut worker,
@@ -754,6 +765,26 @@ async fn supervisor_loop(
                             &mut pending_start,
                             &mut pending_acks,
                             format!("console worker exited unexpectedly: {error:#}"),
+                        );
+                        break;
+                    }
+                }
+                None => {
+                    warn!("console worker reader task exited unexpectedly");
+                    if !try_recover_on_session_change(
+                        &mut worker,
+                        &exe,
+                        &state_dir,
+                        muted,
+                        active_capture,
+                    )
+                    .await
+                    {
+                        notify_dead(
+                            &dead_tx,
+                            &mut pending_start,
+                            &mut pending_acks,
+                            "console worker reader stopped unexpectedly".into(),
                         );
                         break;
                     }
@@ -791,6 +822,7 @@ async fn supervisor_loop(
     }
 
     // Reap worker process cleanly.
+    worker.reader_task.abort();
     let child = worker.child;
     tokio::task::spawn_blocking(move || {
         if !child.wait_timeout(Duration::from_secs(2)) {
@@ -829,6 +861,7 @@ async fn respawn_worker(
     muted: bool,
     active_capture: Option<ActiveCapture>,
 ) -> bool {
+    worker.reader_task.abort();
     let _ = ServiceToWorker::Shutdown.write_to(&mut worker.writer).await;
     worker.child.terminate();
     match spawn_and_handshake(exe, state_dir).await {
