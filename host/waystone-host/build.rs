@@ -169,11 +169,54 @@ fn embed_windows_icon(out_dir: &std::path::Path) -> Result<(), String> {
         ico.extend_from_slice(&data);
     }
 
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    let parts: Vec<u16> = version
+        .split(['.', '-'])
+        .take(3)
+        .filter_map(|s| s.parse::<u16>().ok())
+        .collect();
+    let (maj, min, pat) = (
+        *parts.first().unwrap_or(&0),
+        *parts.get(1).unwrap_or(&1),
+        *parts.get(2).unwrap_or(&0),
+    );
+
     let ico_path = out_dir.join("waystone.ico");
     std::fs::write(&ico_path, ico).map_err(|e| format!("writing ico: {e}"))?;
     let rc_path = out_dir.join("host.rc");
-    std::fs::write(&rc_path, "1 ICON \"waystone.ico\"\n")
-        .map_err(|e| format!("writing rc: {e}"))?;
+    let rc = format!(
+        r#"1 ICON "waystone.ico"
+
+1 VERSIONINFO
+FILEVERSION {maj},{min},{pat},0
+PRODUCTVERSION {maj},{min},{pat},0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Waystone"
+      VALUE "FileDescription", "Waystone Host Agent"
+      VALUE "FileVersion", "{maj}.{min}.{pat}.0"
+      VALUE "InternalName", "waystone-host"
+      VALUE "OriginalFilename", "waystone-host.exe"
+      VALUE "ProductName", "Waystone"
+      VALUE "ProductVersion", "{maj}.{min}.{pat}.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"#
+    );
+    std::fs::write(&rc_path, rc).map_err(|e| format!("writing rc: {e}"))?;
     let res_path = out_dir.join("host.res");
     let status = Command::new("zig")
         .args(["rc", "/fo"])
