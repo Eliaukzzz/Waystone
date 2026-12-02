@@ -18,6 +18,12 @@ client-android/local.properties
 client-android/app/build/
 client-android/app/src/main/jniLibs/
 
+# Desktop client (Tauri + Vite)
+client-desktop/node_modules/
+client-desktop/dist/
+client-desktop/src-tauri/target/
+client-desktop/src-tauri/gen/schemas/
+
 # Runtime data
 /data/
 *.log

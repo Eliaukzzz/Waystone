@@ -1,0 +1,91 @@
+name: Windows Preview Build
+
+# Builds Windows installers (both the Session 0 host setup and the Tauri
+# desktop controller app) directly from a branch or commit without creating a
+# Git tag or GitHub Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch or commit SHA to build (defaults to main)"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  windows-preview:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref_name }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.26.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: client-desktop/pnpm-lock.yaml
+
+      - name: Build waystone-host
+        shell: bash
+        env:
+          WAYSTONE_STRICT_RESOURCES: "1"
+        run: cargo build --release -p waystone-host
+
+      - name: Build waystone-setup (Host Service Installer)
+        shell: bash
+        env:
+          WAYSTONE_HOST_EXE: ${{ github.workspace }}/target/release/waystone-host.exe
+          WAYSTONE_REQUIRE_PAYLOAD: "1"
+          WAYSTONE_STRICT_RESOURCES: "1"
+        run: cargo build --release -p waystone-setup
+
+      - name: Build Waystone Desktop (Tauri NSIS Installer)
+        shell: bash
+        working-directory: client-desktop
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm exec tauri build --bundles nsis
+
+      - name: Stage preview artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse --short HEAD)
+          mkdir -p dist-preview
+          cp target/release/waystone-setup.exe "dist-preview/Waystone-Setup-${sha}.exe"
+          cp target/release/waystone-host.exe "dist-preview/waystone-host-${sha}.exe"
+          nsis=$(ls client-desktop/src-tauri/target/release/bundle/nsis/*-setup.exe | head -n 1)
+          [ -s "$nsis" ] || { echo "::error::desktop NSIS installer missing"; exit 1; }
+          cp "$nsis" "dist-preview/Waystone-Desktop-${sha}-setup.exe"
+          (cd dist-preview && sha256sum *.exe > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload Windows preview installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: waystone-windows-preview
+          path: dist-preview/*
+          retention-days: 14
+          if-no-files-found: error

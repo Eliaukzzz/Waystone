@@ -1,0 +1,40 @@
+[workspace]
+
+[package]
+name = "waystone-desktop"
+version = "0.1.2"
+description = "Waystone cross-platform desktop controller and port-forwarding client"
+edition = "2021"
+rust-version = "1.82"
+
+[lib]
+name = "waystone_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+waystone-proto = { path = "../../crates/waystone-proto" }
+waystone-rtc = { path = "../../crates/waystone-rtc" }
+anyhow = "1"
+base64 = "0.22"
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.9"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.27", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
