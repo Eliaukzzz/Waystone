@@ -1850,9 +1850,17 @@ mod tests {
 
     #[test]
     fn unusable_addresses_are_not_sendable() {
-        // A VM bridge on macOS reports the network address of its subnet.
-        assert!(!is_sendable("192.168.215.0".parse().unwrap()));
+        // Unspecified addresses are never a valid destination on any platform, so
+        // this holds everywhere `is_sendable` runs.
+        assert!(!is_sendable("0.0.0.0".parse().unwrap()));
+        assert!(!is_sendable("::".parse().unwrap()));
         assert!(is_sendable("127.0.0.1".parse().unwrap()));
+
+        // The case that motivated this test — a macOS VM bridge whose subnet has
+        // no usable host at `.0` — cannot be asserted here: only a host that owns
+        // that subnet gets EADDRNOTAVAIL, everywhere else the packet simply
+        // follows the default route and the call succeeds (which is why CI failed
+        // on `192.168.215.0` while developer Macs passed).
     }
 
     #[test]

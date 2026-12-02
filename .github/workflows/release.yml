@@ -12,6 +12,11 @@ on:
         description: "Existing tag to build and publish, e.g. v0.1.1"
         required: true
         type: string
+      gates:
+        description: "Run fmt/clippy/test on the tag first (turn off to backfill an already-released tag)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -27,7 +32,13 @@ jobs:
   # Gate the release on the same three checks developers run locally. This stays
   # on macOS: `waystone-host` only builds for macOS and Windows (there is no
   # Linux platform module), and macOS also compiles the Swift capture layer.
+  #
+  # The checks run against the tag's own source, which is what a tag push should
+  # gate. A backfill dispatch points at a tag that already passed its gates when
+  # it was released, so it may skip them — an old tag can otherwise fail on
+  # runner drift alone (waystone-rtc carried a machine-specific assertion).
   gates:
+    if: github.event_name == 'push' || inputs.gates
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,6 +63,7 @@ jobs:
 
   windows-installer:
     needs: gates
+    if: always() && (needs.gates.result == 'success' || needs.gates.result == 'skipped')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
