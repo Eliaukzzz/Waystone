@@ -3,7 +3,6 @@ import {
   ArrowRight,
   Check,
   Copy,
-  Network,
   Play,
   Plus,
   Square,
@@ -151,15 +150,14 @@ export const PortForwardPanel: React.FC<Props> = ({
   }
 
   return (
-    <div className={`pf-panel ${compact ? "is-compact" : ""}`}>
+    <div className={`pf-ledger ${compact ? "is-compact" : ""}`}>
       <div className="pf-header">
         <div className="pf-title-group">
-          <Network size={15} className="pf-icon" />
-          <h3>Port Forwarding</h3>
-          <span className="pf-badge">
+          <h3 className="mono">PORT FORWARDING</h3>
+          <span className="pf-count mono">
             {tunnelReady
-              ? `${activeForwards.length} active`
-              : `${savedRules.length} saved`}
+              ? `${activeForwards.length} ACTIVE`
+              : `${savedRules.length} SAVED`}
           </span>
         </div>
         {!compact && (
@@ -168,11 +166,11 @@ export const PortForwardPanel: React.FC<Props> = ({
               <button
                 key={p.label}
                 type="button"
-                className="chip-btn"
+                className="preset-trigger mono"
                 onClick={() => applyPreset(p)}
                 title={`127.0.0.1:${p.local} → remote :${p.remote}`}
               >
-                + {p.label}
+                +{p.label}
               </button>
             ))}
           </div>
@@ -183,7 +181,7 @@ export const PortForwardPanel: React.FC<Props> = ({
         <input
           type="text"
           className="input-field pf-label-input"
-          placeholder="Label (e.g. SSH)"
+          placeholder="Label (e.g. SSH, Postgres)"
           value={label}
           onChange={(e) => setLabel(e.target.value)}
         />
@@ -196,7 +194,7 @@ export const PortForwardPanel: React.FC<Props> = ({
           value={localPort}
           onChange={(e) => setLocalPort(e.target.value)}
         />
-        <ArrowRight size={14} className="pf-arrow" />
+        <ArrowRight size={13} className="pf-arrow" />
         <input
           type="number"
           className="input-field pf-port-input mono"
@@ -207,7 +205,7 @@ export const PortForwardPanel: React.FC<Props> = ({
           onChange={(e) => setRemotePort(e.target.value)}
         />
         <button type="submit" className="btn-secondary pf-add-btn">
-          <Plus size={14} />
+          <Plus size={13} />
           <span>Add</span>
         </button>
       </form>
@@ -216,11 +214,17 @@ export const PortForwardPanel: React.FC<Props> = ({
 
       {savedRules.length === 0 ? (
         <div className="pf-empty">
-          Map any remote localhost port (SSH, Dev Server, RDP) to your local
-          machine over Waystone&apos;s encrypted P2P/TURN tunnel.
+          Expose any remote localhost TCP port (SSH, Dev Server, RDP) on{" "}
+          <code>127.0.0.1</code> over Waystone&apos;s encrypted tunnel.
         </div>
       ) : (
-        <div className="pf-list">
+        <div className="pf-table">
+          <div className="pf-table-head mono">
+            <span>SERVICE</span>
+            <span>LOCAL BIND</span>
+            <span>REMOTE</span>
+            <span className="align-right">ACTIONS</span>
+          </div>
           {savedRules.map((rule) => {
             const live = activeByLocal.get(rule.local_port);
             const isRunning = Boolean(live);
@@ -230,32 +234,36 @@ export const PortForwardPanel: React.FC<Props> = ({
                 key={rule.id}
                 className={`pf-row ${isRunning ? "is-running" : ""}`}
               >
-                <div className="pf-row-main">
-                  <span
-                    className={`status-dot ${isRunning ? "online" : "idle"}`}
-                  />
+                <div className="pf-cell-service">
+                  <span className={`led ${isRunning ? "online" : "idle"}`} />
                   <span className="pf-row-label">{rule.label}</span>
-                  <span className="pf-row-mapping mono">
-                    127.0.0.1:{rule.local_port}
-                    <ArrowRight size={11} />:{rule.remote_port}
-                  </span>
-                </div>
-                <div className="pf-row-actions">
                   {isRunning && (
                     <span className="pf-conn-count mono">
                       {live!.active_connections} conn
                     </span>
                   )}
+                </div>
+
+                <div className="pf-cell-bind mono">
+                  127.0.0.1:{rule.local_port}
+                </div>
+
+                <div className="pf-cell-remote mono">
+                  <ArrowRight size={11} className="pf-row-arrow" />
+                  <span>:{rule.remote_port}</span>
+                </div>
+
+                <div className="pf-row-actions">
                   <button
                     type="button"
                     className="icon-btn"
-                    title="Copy local address"
+                    title="Copy 127.0.0.1 address"
                     onClick={() => copyAddress(rule.local_port)}
                   >
                     {copiedPort === rule.local_port ? (
-                      <Check size={13} />
+                      <Check size={12} />
                     ) : (
-                      <Copy size={13} />
+                      <Copy size={12} />
                     )}
                   </button>
                   {tunnelReady && (
@@ -266,7 +274,7 @@ export const PortForwardPanel: React.FC<Props> = ({
                       title={isRunning ? "Stop forward" : "Start forward"}
                       onClick={() => toggleRule(rule)}
                     >
-                      {isRunning ? <Square size={12} /> : <Play size={12} />}
+                      {isRunning ? <Square size={11} /> : <Play size={11} />}
                     </button>
                   )}
                   <button
@@ -275,7 +283,7 @@ export const PortForwardPanel: React.FC<Props> = ({
                     title="Remove rule"
                     onClick={() => deleteRule(rule)}
                   >
-                    <Trash2 size={13} />
+                    <Trash2 size={12} />
                   </button>
                 </div>
               </div>

@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Cpu,
   Laptop,
   Link2,
   LogOut,
@@ -11,9 +10,7 @@ import {
   PhoneOff,
   Play,
   RefreshCw,
-  ShieldCheck,
   Terminal,
-  Wifi,
 } from "lucide-react";
 import { PortForwardPanel } from "./components/PortForwardPanel";
 import { StreamStage } from "./components/StreamStage";
@@ -31,7 +28,7 @@ const IS_TAURI =
 const MOCK_SNAPSHOT: AppSnapshot = {
   paired: true,
   device_id: "a84f92c1e03b417d",
-  device_name: "MacBook Pro (Desktop)",
+  device_name: "MacBook Pro",
   platform: "macOS",
   endpoint: "relay.waystone.local:8443",
   pool_status: "online",
@@ -95,9 +92,30 @@ const MOCK_SNAPSHOT: AppSnapshot = {
   last_error: null,
 };
 
+/** Standing boundary stone mark matching `docs/brand/icon.svg` & iOS `WaystoneMark`. */
+function WaystoneMark({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 1024 1024"
+      fill="none"
+      aria-hidden="true"
+      className="waystone-mark"
+    >
+      <path
+        fill="currentColor"
+        fillRule="evenodd"
+        clipRule="evenodd"
+        d="M330 840L366 352C380 190 644 190 658 352L694 840H330ZM462 488V652L598 570L462 488Z"
+      />
+    </svg>
+  );
+}
+
 function platformIcon(platform: string) {
-  if (platform === "macos") return <Laptop size={15} />;
-  return <Monitor size={15} />;
+  if (platform === "macos") return <Laptop size={13} strokeWidth={1.75} />;
+  return <Monitor size={13} strokeWidth={1.75} />;
 }
 
 function platformLabel(platform: string) {
@@ -113,8 +131,16 @@ function platformLabel(platform: string) {
   }
 }
 
+function latencyTone(rttMs: number | null): "good" | "warn" | "bad" | "idle" {
+  if (rttMs === null) return "idle";
+  if (rttMs < 35) return "good";
+  if (rttMs < 90) return "warn";
+  return "bad";
+}
+
 const IS_MACOS =
-  typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  typeof navigator !== "undefined" &&
+  /mac/i.test(navigator.platform || navigator.userAgent);
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(
@@ -285,7 +311,11 @@ export default function App() {
               ...prev.session.forwards.filter(
                 (f) => f.local_port !== localPort,
               ),
-              { local_port: localPort, remote_port: remotePort, active_connections: 0 },
+              {
+                local_port: localPort,
+                remote_port: remotePort,
+                active_connections: 0,
+              },
             ],
           },
         };
@@ -347,96 +377,103 @@ export default function App() {
 
   const poolOnline = snapshot.pool_status === "online";
   const poolConnecting = snapshot.pool_status === "connecting";
+  const onlineCount = hosts.filter((h) => h.online).length;
 
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className={`sidebar-drag ${IS_MACOS ? "is-macos" : ""}`} data-tauri-drag-region>
+        <div
+          className={`sidebar-header ${IS_MACOS ? "is-macos" : ""}`}
+          data-tauri-drag-region
+        >
           <div className="brand">
-            <span className="brand-mark" />
-            <span className="brand-name">Waystone</span>
+            <WaystoneMark size={16} />
+            <span className="brand-name mono">WAYSTONE</span>
           </div>
           {snapshot.paired && (
             <button
               type="button"
               className="icon-btn"
-              title="Reconnect pool"
+              title="Reconnect relay"
               onClick={() => IS_TAURI && invoke("reconnect_pool")}
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={12} />
             </button>
           )}
         </div>
 
-        <div className="sidebar-section-label">
-          <span>Devices</span>
+        <div className="rail-meta-bar">
+          <span className="rail-kicker mono">
+            HOSTS {hosts.length > 0 ? `${onlineCount}/${hosts.length}` : "0"}
+          </span>
           <span
-            className={`pool-pill ${poolOnline ? "is-online" : poolConnecting ? "is-busy" : ""}`}
+            className={`rail-status mono ${
+              poolOnline ? "is-online" : poolConnecting ? "is-busy" : ""
+            }`}
           >
             <span
-              className={`status-dot ${poolOnline ? "online" : poolConnecting ? "busy" : "idle"}`}
+              className={`led ${
+                poolOnline ? "online" : poolConnecting ? "busy" : "idle"
+              }`}
             />
             {poolOnline
-              ? "Online"
+              ? "ONLINE"
               : poolConnecting
-                ? "Connecting"
+                ? "SYNCING"
                 : snapshot.paired
-                  ? "Offline"
-                  : "Unpaired"}
+                  ? "OFFLINE"
+                  : "UNPAIRED"}
           </span>
         </div>
 
         <div className="device-list">
           {!snapshot.paired ? (
             <div className="sidebar-empty">
-              Pair with your Waystone relay to see online Mac &amp; Windows
-              hosts.
+              Pair with a Waystone relay to list online Mac &amp; Windows hosts.
             </div>
           ) : hosts.length === 0 ? (
-            <div className="sidebar-empty">
-              No hosts paired in this pool yet.
-            </div>
+            <div className="sidebar-empty">No hosts enrolled in this pool.</div>
           ) : (
             hosts.map((peer) => {
               const isSelected = peer.device.id === selectedId;
               const isInSession =
                 snapshot.session?.peer_id === peer.device.id;
+              const tone = latencyTone(peer.rtt_ms);
               return (
                 <button
                   key={peer.device.id}
                   type="button"
-                  className={`device-item ${isSelected ? "is-selected" : ""} ${!peer.online ? "is-offline" : ""}`}
+                  className={`device-row ${isSelected ? "is-selected" : ""} ${
+                    !peer.online ? "is-offline" : ""
+                  }`}
                   onClick={() => setSelectedId(peer.device.id)}
                 >
-                  <div className="device-item-icon">
-                    {platformIcon(peer.device.platform)}
-                  </div>
-                  <div className="device-item-body">
-                    <div className="device-item-name">{peer.device.name}</div>
-                    <div className="device-item-meta">
-                      <span>{platformLabel(peer.device.platform)}</span>
-                      {peer.online && peer.rtt_ms !== null && (
-                        <span className="mono">{peer.rtt_ms} ms</span>
-                      )}
-                      {isInSession && (
-                        <span className="tag-tunnel">Tunnel</span>
-                      )}
-                      {!isInSession && peer.busy && (
-                        <span className="tag-busy">In use</span>
-                      )}
-                    </div>
-                  </div>
-                  <span
-                    className={`status-dot ${
-                      isInSession
-                        ? "online"
+                  <div className="device-row-top">
+                    <span className="device-row-title">
+                      <span className="device-row-ico">
+                        {platformIcon(peer.device.platform)}
+                      </span>
+                      <span className="device-row-name">
+                        {peer.device.name}
+                      </span>
+                    </span>
+                    <span className={`device-row-rtt mono tone-${tone}`}>
+                      {isInSession
+                        ? "TUNNEL"
                         : !peer.online
-                          ? "idle"
+                          ? "OFF"
                           : peer.busy
-                            ? "busy"
-                            : "online"
-                    }`}
-                  />
+                            ? "BUSY"
+                            : peer.rtt_ms !== null
+                              ? `${peer.rtt_ms}ms`
+                              : "RDY"}
+                    </span>
+                  </div>
+                  <div className="device-row-sub mono">
+                    <span>{platformLabel(peer.device.platform)}</span>
+                    <span className="sep">/</span>
+                    <span>{peer.device.id.slice(0, 6)}</span>
+                  </div>
                 </button>
               );
             })
@@ -458,7 +495,7 @@ export default function App() {
               title="Unpair this desktop"
               onClick={handleUnpair}
             >
-              <LogOut size={13} />
+              <LogOut size={12} />
             </button>
           )}
         </div>
@@ -468,127 +505,127 @@ export default function App() {
         <div className="workspace-drag" data-tauri-drag-region />
 
         {snapshot.last_error && (
-          <div className="banner-error">{snapshot.last_error}</div>
+          <div className="banner-error mono">{snapshot.last_error}</div>
         )}
 
-        {!snapshot.paired ? (
-          <div className="center-stage">
-            <form className="pair-card" onSubmit={handlePair}>
-              <div className="pair-badge">
-                <ShieldCheck size={16} />
-                <span>End-to-End Encrypted Pool</span>
-              </div>
-              <h1>Connect to Waystone</h1>
-              <p>
-                Paste a <code>waystone://pair?...</code> link from your{" "}
-                <code>waystoned</code> server to control Mac &amp; Windows hosts
-                or forward local ports.
-              </p>
-              <label className="field-label">
-                Pairing Link
-                <input
-                  type="text"
-                  className="input-field mono"
-                  placeholder="waystone://pair?ep=...&turn=...&fp=...&tk=..."
-                  value={pairUri}
-                  onChange={(e) => setPairUri(e.target.value)}
-                  required
-                />
-              </label>
-              <label className="field-label">
-                This Device Name (optional)
-                <input
-                  type="text"
-                  className="input-field"
-                  placeholder={snapshot.device_name}
-                  value={pairName}
-                  onChange={(e) => setPairName(e.target.value)}
-                />
-              </label>
-              {pairError && <div className="inline-error">{pairError}</div>}
-              <button
-                type="submit"
-                className="btn-primary full"
-                disabled={pairing}
-              >
-                <Link2 size={15} />
-                <span>{pairing ? "Pairing…" : "Join Pool"}</span>
-              </button>
-            </form>
-          </div>
-        ) : snapshot.session && snapshot.session.headless ? (
-          <div className="detail-stage">
-            <div className="headless-hero">
-              <div className="headless-meta">
-                <span className="headless-badge">
-                  <Terminal size={13} />
-                  Headless Tunnel · 0 GPU
-                </span>
-                <h1>{snapshot.session.peer_name}</h1>
-                <div className="hero-sub">
-                  <span
-                    className={`status-dot ${snapshot.session.status === "connected" ? "online" : "busy"}`}
-                  />
-                  <span>
-                    {snapshot.session.status === "connected"
-                      ? snapshot.session.relayed
-                        ? "Connected via Relay"
-                        : "Direct P2P Tunnel"
-                      : "Establishing encrypted tunnel…"}
-                  </span>
-                  {snapshot.session.rtt_ms !== null && (
-                    <span className="mono">
-                      · {snapshot.session.rtt_ms} ms
-                    </span>
-                  )}
+        <div className="workspace-body">
+          {!snapshot.paired ? (
+            <div className="center-stage">
+              <form className="pair-ledger" onSubmit={handlePair}>
+                <div className="pair-kicker mono">
+                  <WaystoneMark size={14} />
+                  <span>ENROLL DESKTOP CONTROLLER</span>
                 </div>
-              </div>
-              <div className="hero-actions">
-                {selectedPeer && (
+                <h1>Connect to Waystone</h1>
+                <p>
+                  Paste a <code>waystone://pair?...</code> invite link from{" "}
+                  <code>waystoned</code> to control Mac &amp; Windows hosts or
+                  forward TCP ports over encrypted WebRTC.
+                </p>
+                <label className="field-label">
+                  <span className="mono">PAIRING URI</span>
+                  <input
+                    type="text"
+                    className="input-field mono"
+                    placeholder="waystone://pair?ep=...&turn=...&fp=...&tk=..."
+                    value={pairUri}
+                    onChange={(e) => setPairUri(e.target.value)}
+                    required
+                  />
+                </label>
+                <label className="field-label">
+                  <span className="mono">DEVICE NAME (OPTIONAL)</span>
+                  <input
+                    type="text"
+                    className="input-field"
+                    placeholder={snapshot.device_name}
+                    value={pairName}
+                    onChange={(e) => setPairName(e.target.value)}
+                  />
+                </label>
+                {pairError && <div className="inline-error">{pairError}</div>}
+                <button
+                  type="submit"
+                  className="btn-primary full"
+                  disabled={pairing}
+                >
+                  <Link2 size={14} />
+                  <span>{pairing ? "Pairing…" : "Join Pool"}</span>
+                </button>
+              </form>
+            </div>
+          ) : snapshot.session && snapshot.session.headless ? (
+            <div className="console-ledger">
+              <header className="machine-band">
+                <div className="machine-ident">
+                  <div className="machine-eyebrow mono">
+                    <span className="led online" />
+                    <span>HEADLESS TUNNEL · 0 GPU</span>
+                    <span className="sep">/</span>
+                    <span>
+                      {snapshot.session.status === "connected"
+                        ? snapshot.session.relayed
+                          ? "RELAYED"
+                          : "DIRECT P2P"
+                        : "CONNECTING"}
+                    </span>
+                    {snapshot.session.rtt_ms !== null && (
+                      <>
+                        <span className="sep">/</span>
+                        <span
+                          className={`tone-${latencyTone(snapshot.session.rtt_ms)}`}
+                        >
+                          {snapshot.session.rtt_ms} ms
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <h1>{snapshot.session.peer_name}</h1>
+                </div>
+
+                <div className="machine-actions">
+                  {selectedPeer && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => handleConnect(selectedPeer, false)}
+                    >
+                      <Play size={13} />
+                      <span>Open Desktop</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="btn-secondary"
-                    onClick={() => handleConnect(selectedPeer, false)}
+                    className="btn-danger"
+                    onClick={() => handleDisconnect(false)}
                   >
-                    <Play size={14} />
-                    <span>Open Desktop</span>
+                    <PhoneOff size={13} />
+                    <span>Disconnect</span>
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="btn-danger"
-                  onClick={() => handleDisconnect(false)}
-                >
-                  <PhoneOff size={14} />
-                  <span>Disconnect</span>
-                </button>
-              </div>
-            </div>
-
-            <PortForwardPanel
-              peerId={snapshot.session.peer_id}
-              savedRules={
-                snapshot.saved_forwards[snapshot.session.peer_id] ?? []
-              }
-              activeForwards={snapshot.session.forwards}
-              tunnelReady={snapshot.session.tunnel_ready}
-              onSaveRules={handleSaveRules}
-              onStartForward={handleStartForward}
-              onStopForward={handleStopForward}
-            />
-          </div>
-        ) : selectedPeer ? (
-          <div className="detail-stage">
-            <div className="device-hero">
-              <div className="device-hero-left">
-                <div className="device-hero-icon">
-                  {platformIcon(selectedPeer.device.platform)}
                 </div>
-                <div>
-                  <h1>{selectedPeer.device.name}</h1>
-                  <div className="hero-sub">
+              </header>
+
+              <section className="forwards-band">
+                <PortForwardPanel
+                  peerId={snapshot.session.peer_id}
+                  savedRules={
+                    snapshot.saved_forwards[snapshot.session.peer_id] ?? []
+                  }
+                  activeForwards={snapshot.session.forwards}
+                  tunnelReady={snapshot.session.tunnel_ready}
+                  onSaveRules={handleSaveRules}
+                  onStartForward={handleStartForward}
+                  onStopForward={handleStopForward}
+                />
+              </section>
+            </div>
+          ) : selectedPeer ? (
+            <div className="console-ledger">
+              <header className="machine-band">
+                <div className="machine-ident">
+                  <div className="machine-eyebrow mono">
                     <span
-                      className={`status-dot ${
+                      className={`led ${
                         !selectedPeer.online
                           ? "idle"
                           : selectedPeer.busy
@@ -599,125 +636,169 @@ export default function App() {
                     <span>
                       {selectedPeer.online
                         ? selectedPeer.busy
-                          ? "Busy in another session"
-                          : "Ready to connect"
-                        : "Offline"}
+                          ? "IN SESSION"
+                          : "READY"
+                        : "OFFLINE"}
                     </span>
-                    <span>· {platformLabel(selectedPeer.device.platform)}</span>
-                    {selectedPeer.rtt_ms !== null && (
-                      <span className="mono">
-                        · <Wifi size={12} className="inline-ico" />{" "}
-                        {selectedPeer.rtt_ms} ms
-                      </span>
+                    <span className="sep">/</span>
+                    <span>
+                      {platformLabel(selectedPeer.device.platform).toUpperCase()}
+                    </span>
+                    <span className="sep">/</span>
+                    <span>{selectedPeer.device.id.slice(0, 8)}</span>
+                    {selectedPeer.online && selectedPeer.rtt_ms !== null && (
+                      <>
+                        <span className="sep">/</span>
+                        <span
+                          className={`tone-${latencyTone(selectedPeer.rtt_ms)}`}
+                        >
+                          {selectedPeer.rtt_ms} ms
+                        </span>
+                      </>
                     )}
                   </div>
+                  <h1>{selectedPeer.device.name}</h1>
                 </div>
-              </div>
 
-              <div className="hero-actions">
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={!selectedPeer.online || selectedPeer.busy}
-                  onClick={() => handleConnect(selectedPeer, true)}
-                >
-                  <Network size={14} />
-                  <span>Headless Forward</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!selectedPeer.online || selectedPeer.busy}
-                  onClick={() => handleConnect(selectedPeer, false)}
-                >
-                  <Play size={14} />
-                  <span>Remote Desktop</span>
-                </button>
-              </div>
-            </div>
+                <div className="machine-actions">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={!selectedPeer.online || selectedPeer.busy}
+                    onClick={() => handleConnect(selectedPeer, true)}
+                  >
+                    <Terminal size={13} />
+                    <span>Headless Tunnel</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!selectedPeer.online || selectedPeer.busy}
+                    onClick={() => handleConnect(selectedPeer, false)}
+                  >
+                    <Play size={13} fill="currentColor" />
+                    <span>Remote Desktop</span>
+                  </button>
+                </div>
+              </header>
 
-            <div className="preset-bar">
-              <div className="preset-group">
-                <Cpu size={13} className="muted-ico" />
-                <span className="preset-label">Stream</span>
-                <div className="segmented">
-                  {(["h264", "h265"] as const).map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      className={preset.codec === c ? "is-active" : ""}
-                      onClick={() => setPreset((p) => ({ ...p, codec: c }))}
-                    >
-                      {c.toUpperCase()}
-                    </button>
-                  ))}
+              <section className="spec-strip" aria-label="Stream settings">
+                <div className="spec-cell">
+                  <span className="spec-kicker mono">CODEC</span>
+                  <div className="segmented mono">
+                    {(["h264", "h265"] as const).map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={preset.codec === c ? "is-active" : ""}
+                        onClick={() => setPreset((p) => ({ ...p, codec: c }))}
+                      >
+                        {c.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
                 </div>
-                <div className="segmented">
-                  {[
-                    { label: "1080p", w: 1920, h: 1080 },
-                    { label: "1440p", w: 2560, h: 1440 },
-                    { label: "4K", w: 3840, h: 2160 },
-                  ].map((r) => (
-                    <button
-                      key={r.label}
-                      type="button"
-                      className={preset.width === r.w ? "is-active" : ""}
-                      onClick={() =>
-                        setPreset((p) => ({ ...p, width: r.w, height: r.h }))
-                      }
-                    >
-                      {r.label}
-                    </button>
-                  ))}
-                </div>
-                <div className="segmented mono">
-                  {([30, 45, 60] as const).map((f) => (
-                    <button
-                      key={f}
-                      type="button"
-                      className={preset.fps === f ? "is-active" : ""}
-                      onClick={() => setPreset((p) => ({ ...p, fps: f }))}
-                    >
-                      {f}fps
-                    </button>
-                  ))}
-                </div>
-              </div>
 
-              <label className="audio-toggle">
-                <input
-                  type="checkbox"
-                  checked={preset.audio}
-                  onChange={(e) =>
-                    setPreset((p) => ({ ...p, audio: e.target.checked }))
+                <div className="spec-cell">
+                  <span className="spec-kicker mono">RESOLUTION</span>
+                  <div className="segmented mono">
+                    {[
+                      { label: "1080p", w: 1920, h: 1080 },
+                      { label: "1440p", w: 2560, h: 1440 },
+                      { label: "4K", w: 3840, h: 2160 },
+                    ].map((r) => (
+                      <button
+                        key={r.label}
+                        type="button"
+                        className={preset.width === r.w ? "is-active" : ""}
+                        onClick={() =>
+                          setPreset((p) => ({
+                            ...p,
+                            width: r.w,
+                            height: r.h,
+                          }))
+                        }
+                      >
+                        {r.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="spec-cell">
+                  <span className="spec-kicker mono">FRAME RATE</span>
+                  <div className="segmented mono">
+                    {([30, 45, 60] as const).map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        className={preset.fps === f ? "is-active" : ""}
+                        onClick={() => setPreset((p) => ({ ...p, fps: f }))}
+                      >
+                        {f}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="spec-cell spec-cell-audio">
+                  <span className="spec-kicker mono">AUDIO</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={preset.audio}
+                    className={`hw-switch mono ${preset.audio ? "is-on" : ""}`}
+                    onClick={() =>
+                      setPreset((p) => ({ ...p, audio: !p.audio }))
+                    }
+                  >
+                    <span className="hw-switch-track">
+                      <span className="hw-switch-thumb" />
+                    </span>
+                    <span className="hw-switch-label">
+                      {preset.audio ? "ON" : "OFF"}
+                    </span>
+                  </button>
+                </div>
+              </section>
+
+              <section className="forwards-band">
+                <PortForwardPanel
+                  peerId={selectedPeer.device.id}
+                  savedRules={
+                    snapshot.saved_forwards[selectedPeer.device.id] ?? []
                   }
+                  activeForwards={[]}
+                  tunnelReady={false}
+                  onSaveRules={handleSaveRules}
+                  onStartForward={handleStartForward}
+                  onStopForward={handleStopForward}
                 />
-                <span>Audio</span>
-              </label>
+              </section>
             </div>
+          ) : (
+            <div className="center-stage">
+              <div className="empty-state">
+                <WaystoneMark size={26} />
+                <h2>Select a host</h2>
+                <p>
+                  Choose an online Mac or Windows machine from the left ledger
+                  to open a desktop stream or headless TCP tunnel.
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
 
-            <PortForwardPanel
-              peerId={selectedPeer.device.id}
-              savedRules={snapshot.saved_forwards[selectedPeer.device.id] ?? []}
-              activeForwards={[]}
-              tunnelReady={false}
-              onSaveRules={handleSaveRules}
-              onStartForward={handleStartForward}
-              onStopForward={handleStopForward}
-            />
+        <footer className="status-bar mono">
+          <div className="status-bar-left">
+            <Network size={11} />
+            <span>DTLS / SRTP · P2P + TURN FALLBACK</span>
           </div>
-        ) : (
-          <div className="center-stage">
-            <div className="empty-state">
-              <Monitor size={28} />
-              <h2>Select a host device</h2>
-              <p>
-                Choose any online Mac or Windows machine from the left to start
-                a remote desktop session or headless port forward.
-              </p>
-            </div>
+          <div className="status-bar-right">
+            {snapshot.endpoint && <span>{snapshot.endpoint}</span>}
           </div>
-        )}
+        </footer>
       </main>
     </div>
   );
