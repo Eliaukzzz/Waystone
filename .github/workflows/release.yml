@@ -84,10 +84,12 @@ jobs:
       # The installer embeds the host executable as its payload: `build.rs` reads
       # WAYSTONE_HOST_EXE. Building setup first would compile fine but install an
       # empty shell, so WAYSTONE_REQUIRE_PAYLOAD makes the missing payload fatal.
+      # The path must be absolute: build scripts run with the crate directory
+      # (host/waystone-setup) as CWD, so a relative path would resolve elsewhere.
       - name: Build waystone-setup (self-contained installer)
         shell: bash
         env:
-          WAYSTONE_HOST_EXE: target/release/waystone-host.exe
+          WAYSTONE_HOST_EXE: ${{ github.workspace }}/target/release/waystone-host.exe
           WAYSTONE_REQUIRE_PAYLOAD: "1"
           WAYSTONE_STRICT_RESOURCES: "1"
         run: cargo build --release -p waystone-setup
@@ -101,8 +103,8 @@ jobs:
           for f in "$host" "$setup"; do
             [ -s "$f" ] || { echo "::error::$f is missing or empty"; exit 1; }
           done
-          host_bytes=$(stat -c%s "$host")
-          setup_bytes=$(stat -c%s "$setup")
+          host_bytes=$(wc -c < "$host")
+          setup_bytes=$(wc -c < "$setup")
           echo "host=${host_bytes}B setup=${setup_bytes}B"
           # The payload is embedded verbatim, so the installer can never be
           # smaller than the host binary it ships.
@@ -123,7 +125,9 @@ jobs:
 
       # `files` updates an existing release's assets in place, which is what the
       # workflow_dispatch path needs for v0.1.0 / v0.1.1. Notes and body are left
-      # untouched so hand-written release notes survive a re-run.
+      # untouched so hand-written release notes survive a re-run. Only a tag push
+      # may claim the "Latest" badge: a dispatch usually backfills an older tag, and
+      # creating a release there would otherwise bump it above the real latest.
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
@@ -134,6 +138,7 @@ jobs:
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
+          make_latest: ${{ github.event_name == 'push' && 'true' || 'false' }}
 
       - uses: actions/upload-artifact@v4
         if: always()

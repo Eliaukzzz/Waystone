@@ -119,7 +119,7 @@ RUST_LOG=waystone_host=debug ./target/release/waystone-host --state-dir /tmp/wsq
 # 3. iOS（App 里还没有服务器时，才会用到配对链接）
 cd client-ios && scripts/build-rust.sh release && xcodegen generate
 TEST_RUNNER_WAYSTONE_PAIR_URI="$(../target/release/waystoned pair --role controller --data-dir /tmp/wsqa/server)" \
-TEST_RUNNER_WAYSTONE_SHOTS="$PWD/../docs/acceptance" \
+TEST_RUNNER_WAYSTONE_SHOTS=/tmp/wsqa/shots \
 xcodebuild -scheme WaystoneAcceptance -destination 'platform=iOS Simulator,name=<模拟器>' test
 ```
 
@@ -143,21 +143,6 @@ xcodebuild -scheme WaystoneAcceptance -destination 'platform=iOS Simulator,name=
 | 挂断 | 「仅断开，不锁屏」 | `ended by the controller: UserHangup`，未锁屏；本次共发 525 帧视频、1918 个音频包 |
 
 App 侧调试日志每 2 秒打印一次收包数、解码数和跳帧数。桌面静止时稳定在每 2 秒 10 帧（即 5 fps 保活），跳帧为 0。
-
-### 3.3 截图
-
-| | |
-|---|---|
-| ![首页](acceptance/01-home.png) | ![卡牌预设](acceptance/02-stream-cards.png) |
-| 01 首页：服务器在线，主机可用 | 02 串流中，卡牌预设（右侧三个热键） |
-| ![控制面板](acceptance/03-panel.png) | ![视觉小说](acceptance/04-novel.png) |
-| 03 控制面板 | 04 视觉小说：顶部「快进」、两侧边缘区 |
-| ![日常](acceptance/05-routine.png) | ![触控板](acceptance/06-trackpad.png) |
-| 05 日常：左下摇杆，右下数字键和动作键 | 06 触控板模式：白色光标环 |
-| ![挂断后](acceptance/07-home-after.png) | |
-| 07 挂断后回到首页 | |
-
-截图里是被控端 Mac 的真实桌面，推送到公开仓库前请先确认内容可以公开。
 
 ## 4. 本轮验收中发现并修复的问题
 

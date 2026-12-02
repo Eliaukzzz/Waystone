@@ -34,39 +34,6 @@
   <a href="https://github.com/abcdlsj/Waystone/issues">Issues</a>
 </p>
 
-<p align="center">
-  <img src="docs/acceptance/02-stream-cards.png" width="840" alt="Waystone Streaming">
-</p>
-
----
-
-## Screenshots
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/acceptance/07-home-after.png" alt="Device Pool Home"><br>
-      <sub><b>Device Pool</b> — Zero-config host discovery with live online state &amp; RTT</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/acceptance/03-panel.png" alt="Floating Control Panel"><br>
-      <sub><b>Control Panel</b> — Live resolution, frame-rate, touch/trackpad &amp; lock-on-exit toggles</sub>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/acceptance/04-novel.png" alt="Direct Touch Mode"><br>
-      <sub><b>Direct Touch &amp; Hotkeys</b> — Built for card battlers, tactics &amp; visual novels</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/acceptance/06-trackpad.png" alt="Trackpad Mode"><br>
-      <sub><b>Precision Trackpad</b> — Relative cursor control with live P2P / TURN path telemetry</sub>
-    </td>
-  </tr>
-</table>
-
----
-
 ## Highlights
 
 - **Direct P2P First, TURN Fallback (`waystone-rtc`)**: Single-owner `str0m` WebRTC engine with dual-stack IPv4/IPv6 ICE, UPnP/PCP/NAT-PMP, **NAT3↔NAT4 birthday-attack UDP hole punching**, and an embedded TURN relay with configurable bitrate ceiling.

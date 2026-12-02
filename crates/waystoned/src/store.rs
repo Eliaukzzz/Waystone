@@ -159,11 +159,10 @@ impl Store {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS instance (
-                id               INTEGER PRIMARY KEY CHECK (id = 1),
-                server_id        TEXT NOT NULL,
-                fingerprint      TEXT NOT NULL,
-                admin_token_hash TEXT,
-                created_at       INTEGER NOT NULL
+                id          INTEGER PRIMARY KEY CHECK (id = 1),
+                server_id   TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                created_at  INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS tenants (

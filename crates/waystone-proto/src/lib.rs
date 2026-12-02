@@ -24,7 +24,7 @@ pub use signal::{ClientMessage, RtcSignal, ServerMessage, SessionControl};
 /// instead of failing later in the media pipeline.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Default TCP port serving both the admin panel and the WSS signaling channel.
+/// Default TCP port serving the WSS signaling channel (only `/ws` is exposed).
 pub const DEFAULT_HTTPS_PORT: u16 = 8443;
 
 /// Default UDP port serving STUN and TURN.

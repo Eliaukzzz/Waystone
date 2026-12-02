@@ -71,7 +71,16 @@ fn prepare_payload(out_dir: &Path) {
         let src = PathBuf::from(&exe_path);
         println!("cargo:rerun-if-changed={}", src.display());
         let bytes = std::fs::read(&src).unwrap_or_else(|e| {
-            panic!("WAYSTONE_HOST_EXE={} could not be read: {e}", src.display())
+            // Build scripts run with the package directory as CWD, not the
+            // workspace root, so a relative WAYSTONE_HOST_EXE resolves somewhere
+            // surprising. Print both paths to make that obvious.
+            let cwd = std::env::current_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|_| "<unknown>".into());
+            panic!(
+                "WAYSTONE_HOST_EXE={exe_path} could not be read: {e}\n  resolved to: {}\n  build script cwd: {cwd}\n  hint: an absolute path is required; a relative one is resolved against the crate directory, not the workspace root.",
+                src.display()
+            )
         });
         assert!(
             !bytes.is_empty(),
