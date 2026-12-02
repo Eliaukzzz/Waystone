@@ -35,8 +35,11 @@ use crate::platform::{self, Capture, SpeakerMute};
 /// How long the media path may stay down before the session is given up
 /// (design doc 4.5, condition 2).
 pub const RECONNECT_WINDOW: Duration = Duration::from_secs(10);
-/// How long a newly accepted session may go without producing its first video
-/// frame before the host gives up and releases the session.
+/// How long a newly accepted session may wait for initial ICE/DTLS connection
+/// on slow cellular/relayed paths before giving up.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long an established or actively capturing session may go without
+/// producing its first video frame before the host gives up and releases it.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// Keyframe requests closer together than this are merged: Connected,
 /// MediaReady and a PLI tend to arrive within milliseconds, and each forced
@@ -114,7 +117,8 @@ pub struct Session {
     early_candidates: Vec<String>,
     relayed: bool,
     started_at: Instant,
-    connected_once: bool,
+    connected_at: Option<Instant>,
+    capture_started_at: Option<Instant>,
     down_since: Option<Instant>,
     last_keyframe: Option<Instant>,
     keyframe_owed: bool,
@@ -228,7 +232,8 @@ impl Session {
             early_candidates: Vec::new(),
             relayed: false,
             started_at: Instant::now(),
-            connected_once: false,
+            connected_at: None,
+            capture_started_at: None,
             down_since: None,
             last_keyframe: None,
             keyframe_owed: false,
@@ -345,6 +350,7 @@ impl Session {
                                     started_capture.set_bitrate(bitrate);
                                     started_capture.set_audio(self.request.audio);
                                     *capture = Some(started_capture);
+                                    self.capture_started_at.get_or_insert_with(Instant::now);
                                     self.request_keyframe();
                                 }
                                 Ok(Err(error)) => {
@@ -390,6 +396,7 @@ impl Session {
                                     worker.set_bitrate(bitrate);
                                     worker.set_audio(self.request.audio);
                                     *capture_active = true;
+                                    self.capture_started_at.get_or_insert_with(Instant::now);
                                     self.request_keyframe();
                                 }
                                 Ok(Err(error)) => {
@@ -429,7 +436,7 @@ impl Session {
                 }))
             }
             Event::Connected => {
-                self.connected_once = true;
+                self.connected_at.get_or_insert_with(Instant::now);
                 if self.down_since.take().is_some() {
                     info!("media path recovered");
                 } else {
@@ -692,18 +699,18 @@ impl Session {
             }
         }
         let (video_frames, _) = self.sink.counts();
-        if let Some(reason) = startup_watchdog(
+        if let Some((kind, reason)) = startup_watchdog(
             self.started_at,
-            self.connected_once,
-            self.capture_is_running(),
+            self.connected_at,
+            self.capture_started_at,
             video_frames,
             Instant::now(),
         ) {
             warn!(
-                "no video frames produced after {:?} (connected={}, capturing={}), ending session: {:?}",
+                "{kind} after {:?} (connected={}, capturing={}), ending session: {:?}",
                 self.started_at.elapsed(),
-                self.connected_once,
-                self.capture_is_running(),
+                self.connected_at.is_some(),
+                self.capture_started_at.is_some(),
                 reason
             );
             return Some(Outcome::End(reason));
@@ -724,22 +731,33 @@ impl Session {
 
 fn startup_watchdog(
     started_at: Instant,
-    connected_once: bool,
-    capture_running: bool,
+    connected_at: Option<Instant>,
+    capture_started_at: Option<Instant>,
     video_frames: u64,
     now: Instant,
-) -> Option<ByeReason> {
+) -> Option<(&'static str, ByeReason)> {
     if video_frames > 0 {
         return None;
     }
-    if now.saturating_duration_since(started_at) <= FIRST_FRAME_TIMEOUT {
-        return None;
+    // Once transport is connected or capture is running, enforce a tight
+    // first-frame deadline so a wedged capture/IPC pipeline releases promptly.
+    let media_anchor = match (connected_at, capture_started_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(anchor) = media_anchor {
+        if now.saturating_duration_since(anchor) > FIRST_FRAME_TIMEOUT {
+            return Some(("first-frame-timeout", ByeReason::HostError));
+        }
     }
-    if capture_running || connected_once {
-        Some(ByeReason::HostError)
-    } else {
-        Some(ByeReason::NetworkTimeout)
+    // Before ICE/DTLS connects, allow a wider window for high-RTT cellular/TURN
+    // paths while still preventing sessions from wedging the relay forever.
+    if connected_at.is_none() && now.saturating_duration_since(started_at) > CONNECT_TIMEOUT {
+        return Some(("connect-timeout", ByeReason::NetworkTimeout));
     }
+    None
 }
 
 fn resolve(authority: &str) -> Option<SocketAddr> {
@@ -755,39 +773,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn startup_watchdog_allows_grace_period_and_active_media() {
+    fn startup_watchdog_allows_slow_cellular_connect_and_active_media() {
         let start = Instant::now();
+        // 25s without connecting yet is still within CONNECT_TIMEOUT (45s).
         assert_eq!(
-            startup_watchdog(start, false, false, 0, start + FIRST_FRAME_TIMEOUT),
+            startup_watchdog(start, None, None, 0, start + Duration::from_secs(25)),
             None
         );
+        // Once a frame has been produced, the startup watchdog never fires.
         assert_eq!(
             startup_watchdog(
                 start,
-                true,
-                true,
+                Some(start),
+                Some(start),
                 1,
-                start + FIRST_FRAME_TIMEOUT + Duration::from_secs(60)
+                start + CONNECT_TIMEOUT + Duration::from_secs(60)
             ),
             None
         );
     }
 
     #[test]
-    fn startup_watchdog_ends_stalled_session_with_diagnostic_reason() {
+    fn startup_watchdog_distinguishes_connect_and_first_frame_timeouts() {
         let start = Instant::now();
-        let expired = start + FIRST_FRAME_TIMEOUT + Duration::from_millis(1);
         assert_eq!(
-            startup_watchdog(start, false, false, 0, expired),
-            Some(ByeReason::NetworkTimeout)
+            startup_watchdog(
+                start,
+                None,
+                None,
+                0,
+                start + CONNECT_TIMEOUT + Duration::from_millis(1)
+            ),
+            Some(("connect-timeout", ByeReason::NetworkTimeout))
+        );
+        let connected = start + Duration::from_secs(12);
+        assert_eq!(
+            startup_watchdog(
+                start,
+                Some(connected),
+                None,
+                0,
+                connected + FIRST_FRAME_TIMEOUT
+            ),
+            None
         );
         assert_eq!(
-            startup_watchdog(start, true, false, 0, expired),
-            Some(ByeReason::HostError)
+            startup_watchdog(
+                start,
+                Some(connected),
+                None,
+                0,
+                connected + FIRST_FRAME_TIMEOUT + Duration::from_millis(1)
+            ),
+            Some(("first-frame-timeout", ByeReason::HostError))
         );
+        let capturing = start + Duration::from_secs(2);
         assert_eq!(
-            startup_watchdog(start, false, true, 0, expired),
-            Some(ByeReason::HostError)
+            startup_watchdog(
+                start,
+                None,
+                Some(capturing),
+                0,
+                capturing + FIRST_FRAME_TIMEOUT + Duration::from_millis(1)
+            ),
+            Some(("first-frame-timeout", ByeReason::HostError))
         );
     }
 }
