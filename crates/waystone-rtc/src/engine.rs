@@ -57,6 +57,9 @@ pub struct SessionOptions {
     pub audio: bool,
     /// Late bound bitrate ceiling in bits per second.
     pub max_video_bitrate: u32,
+    /// When true, negotiate only the reliable `tunnel` data channel without
+    /// video/audio media tracks (for headless port forwarding).
+    pub headless: bool,
 }
 
 impl SessionOptions {
@@ -66,6 +69,22 @@ impl SessionOptions {
             viewport,
             audio,
             max_video_bitrate: 8_000_000,
+            headless: false,
+        }
+    }
+
+    /// Builds options for a headless data-channel-only port-forwarding session.
+    pub fn headless() -> Self {
+        SessionOptions {
+            viewport: Viewport {
+                width: 0,
+                height: 0,
+                dpi: 0,
+                fps: 0,
+            },
+            audio: false,
+            max_video_bitrate: 0,
+            headless: true,
         }
     }
 }
@@ -98,6 +117,8 @@ pub enum Event {
     AudioFrame { data: Vec<u8>, rtp_time: u64 },
     /// Input frame from the remote controller (host side only).
     Input { reliable: bool, data: Vec<u8> },
+    /// Multiplexed TCP port-forwarding frame over the reliable `tunnel` channel.
+    TunnelData(Vec<u8>),
     /// A data channel opened.
     ChannelOpen(String),
     /// Current path and health of the session.
@@ -231,6 +252,8 @@ impl EngineConfig {
 pub const CHANNEL_INPUT_FAST: &str = "input-fast";
 /// Data channel label for reliable state edges.
 pub const CHANNEL_INPUT_RELIABLE: &str = "input-reliable";
+/// Data channel label for reliable, ordered TCP port forwarding.
+pub const CHANNEL_TUNNEL: &str = "tunnel";
 
 /// Video frames waiting for the engine task. Older frames are dropped first:
 /// a stale frame is worth less than the newest one, and the drop is reported
@@ -247,6 +270,7 @@ enum Command {
     AcceptAnswer(String),
     RemoteCandidate(String),
     SetVideoBitrate(u32),
+    SendTunnel(Vec<u8>),
     Shutdown,
 }
 
@@ -391,6 +415,12 @@ impl Engine {
         }
     }
 
+    /// Sends one encoded tunnel frame over the reliable `tunnel` data channel.
+    /// Queued reliably without dropping when the SCTP buffer is momentarily full.
+    pub fn send_tunnel(&self, data: Vec<u8>) {
+        let _ = self.tx.send(Command::SendTunnel(data));
+    }
+
     /// Caps the outgoing video bitrate; the encoder follows this value.
     pub fn set_video_bitrate(&self, bits_per_second: u32) {
         let _ = self.tx.send(Command::SetVideoBitrate(bits_per_second));
@@ -446,6 +476,8 @@ struct Driver {
     audio_mid: Option<Mid>,
     fast_channel: Option<ChannelId>,
     reliable_channel: Option<ChannelId>,
+    tunnel_channel: Option<ChannelId>,
+    pending_tunnel: VecDeque<Vec<u8>>,
     /// Pending offer handle, kept between `apply()` and `accept_answer()`.
     pending_offer: Option<str0m::change::SdpPendingOffer>,
     turn: Option<TurnClient>,
@@ -552,6 +584,8 @@ impl Driver {
             audio_mid: None,
             fast_channel: None,
             reliable_channel: None,
+            tunnel_channel: None,
+            pending_tunnel: VecDeque::new(),
             pending_offer: None,
             turn: None,
             reflexive: None,
@@ -726,6 +760,7 @@ impl Driver {
     /// owner of the `Rtc`, so it may await here without breaking the invariant.
     async fn drain(&mut self) -> Instant {
         loop {
+            self.flush_tunnel();
             self.flush_pacer().await;
             // TURN events can add a local candidate, which is an `Rtc` mutation,
             // so they are handled before polling the session again.
@@ -1308,6 +1343,11 @@ impl Driver {
         if self.config.role != Role::Controller {
             return;
         }
+        let headless = self
+            .config
+            .session
+            .map(|session| session.headless)
+            .unwrap_or(false);
         let audio = self
             .config
             .session
@@ -1315,20 +1355,28 @@ impl Driver {
             .unwrap_or(true);
 
         let mut changes = self.rtc.sdp_api();
-        let video = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
-        let audio_mid = audio
-            .then(|| changes.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
-        self.video_mid = Some(video);
-        self.audio_mid = audio_mid;
+        if !headless {
+            let video = changes.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+            let audio_mid = audio.then(|| {
+                changes.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None)
+            });
+            self.video_mid = Some(video);
+            self.audio_mid = audio_mid;
 
-        self.fast_channel = Some(changes.add_channel_with_config(ChannelConfig {
-            label: CHANNEL_INPUT_FAST.to_string(),
-            ordered: false,
-            reliability: Reliability::MaxRetransmits { retransmits: 0 },
-            ..Default::default()
-        }));
-        self.reliable_channel = Some(changes.add_channel_with_config(ChannelConfig {
-            label: CHANNEL_INPUT_RELIABLE.to_string(),
+            self.fast_channel = Some(changes.add_channel_with_config(ChannelConfig {
+                label: CHANNEL_INPUT_FAST.to_string(),
+                ordered: false,
+                reliability: Reliability::MaxRetransmits { retransmits: 0 },
+                ..Default::default()
+            }));
+            self.reliable_channel = Some(changes.add_channel_with_config(ChannelConfig {
+                label: CHANNEL_INPUT_RELIABLE.to_string(),
+                ordered: true,
+                ..Default::default()
+            }));
+        }
+        self.tunnel_channel = Some(changes.add_channel_with_config(ChannelConfig {
+            label: CHANNEL_TUNNEL.to_string(),
             ordered: true,
             ..Default::default()
         }));
@@ -1410,14 +1458,21 @@ impl Driver {
                     self.fast_channel = Some(id);
                 } else if label == CHANNEL_INPUT_RELIABLE {
                     self.reliable_channel = Some(id);
+                } else if label == CHANNEL_TUNNEL {
+                    self.tunnel_channel = Some(id);
+                    self.flush_tunnel();
                 }
             }
             RtcEvent::ChannelData(data) => {
-                let reliable = self.reliable_channel == Some(data.id);
-                (self.config.sink)(Event::Input {
-                    reliable,
-                    data: data.data,
-                });
+                if self.tunnel_channel == Some(data.id) {
+                    (self.config.sink)(Event::TunnelData(data.data));
+                } else {
+                    let reliable = self.reliable_channel == Some(data.id);
+                    (self.config.sink)(Event::Input {
+                        reliable,
+                        data: data.data,
+                    });
+                }
             }
             RtcEvent::PeerStats(stats) => {
                 self.rtt_ms = stats.rtt.map(|rtt| rtt.as_millis() as u32);
@@ -1537,6 +1592,10 @@ impl Driver {
                 self.video_bitrate = bits;
                 self.apply_bitrate_ceiling();
             }
+            Command::SendTunnel(data) => {
+                self.pending_tunnel.push_back(data);
+                self.flush_tunnel();
+            }
             Command::Shutdown => {
                 self.closed = true;
             }
@@ -1614,6 +1673,27 @@ impl Driver {
             Ok(true) => {}
             Ok(false) => debug!("input channel congested, dropping frame"),
             Err(error) => debug!("input write failed: {error}"),
+        }
+    }
+
+    fn flush_tunnel(&mut self) {
+        let Some(id) = self.tunnel_channel else {
+            return;
+        };
+        while let Some(front) = self.pending_tunnel.front() {
+            let Some(mut channel) = self.rtc.channel(id) else {
+                break;
+            };
+            match channel.write(true, front) {
+                Ok(true) => {
+                    self.pending_tunnel.pop_front();
+                }
+                Ok(false) => break,
+                Err(error) => {
+                    debug!("tunnel write failed: {error}");
+                    self.pending_tunnel.pop_front();
+                }
+            }
         }
     }
 

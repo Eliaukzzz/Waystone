@@ -462,6 +462,7 @@ async fn pairing_auth_and_session_flow() {
                 },
                 audio: true,
                 video_codec: waystone_proto::VideoCodec::H265,
+                headless: false,
             }
             .to_json()
             .into(),
@@ -847,6 +848,7 @@ async fn multi_tenant_invite_isolation_and_user_removal() {
                 },
                 audio: false,
                 video_codec: waystone_proto::VideoCodec::H264,
+                headless: false,
             }
             .to_json()
             .into(),

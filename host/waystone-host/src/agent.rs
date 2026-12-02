@@ -241,6 +241,7 @@ async fn handle(
             viewport,
             audio,
             video_codec,
+            headless,
             ..
         } => {
             // The server refuses a second controller while one is connected,
@@ -256,6 +257,7 @@ async fn handle(
                 viewport,
                 audio,
                 codec: video_codec,
+                headless,
             };
             match Session::start(
                 request,

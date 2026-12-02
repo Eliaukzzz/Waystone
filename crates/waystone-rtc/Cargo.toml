@@ -13,6 +13,7 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 waystone-proto = { path = "../waystone-proto" }
+anyhow = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
 thiserror = { workspace = true }

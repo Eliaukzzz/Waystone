@@ -88,6 +88,10 @@ pub enum ClientMessage {
         /// Codec the controller can decode; HEVC when omitted.
         #[serde(default)]
         video_codec: VideoCodec,
+        /// When true, open a data-channel-only session (for port forwarding)
+        /// without starting desktop capture or audio on the host.
+        #[serde(default)]
+        headless: bool,
     },
     /// Relay an SDP/ICE message to the peer of an existing session.
     RtcSignal {
@@ -193,6 +197,9 @@ pub enum ServerMessage {
         /// Codec the controller asked for; echoed to both ends.
         #[serde(default)]
         video_codec: VideoCodec,
+        /// Echoed from [`ClientMessage::SessionStart::headless`].
+        #[serde(default)]
+        headless: bool,
     },
     /// The requested peer cannot accept a session right now.
     SessionRejected { reason: String },
@@ -287,6 +294,7 @@ mod tests {
             },
             audio: true,
             video_codec: VideoCodec::H264,
+            headless: false,
         };
         let json = message.to_json();
         assert!(json.contains("\"type\":\"session_start\""));

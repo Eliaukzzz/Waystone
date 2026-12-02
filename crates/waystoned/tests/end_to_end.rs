@@ -455,6 +455,7 @@ async fn full_session_delivers_media_both_ways() {
             viewport,
             audio: true,
             video_codec: waystone_proto::VideoCodec::H265,
+            headless: false,
         })
         .await;
     let session_id = match controller

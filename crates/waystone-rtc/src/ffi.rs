@@ -296,6 +296,7 @@ unsafe fn start_inner(
             },
             audio: config.audio,
             max_video_bitrate: 12_000_000,
+            headless: false,
         });
     }
 
@@ -534,7 +535,10 @@ fn control_json(event: &Event) -> Vec<u8> {
         Event::KeyframeRequest => serde_json::json!({"kind": "keyframe_request"}),
         Event::FrameDropped => serde_json::json!({"kind": "frame_dropped"}),
         Event::Closed(reason) => serde_json::json!({"kind": "closed", "reason": reason}),
-        Event::VideoFrame { .. } | Event::AudioFrame { .. } | Event::Input { .. } => {
+        Event::VideoFrame { .. }
+        | Event::AudioFrame { .. }
+        | Event::Input { .. }
+        | Event::TunnelData(_) => {
             // Media never reaches this path; it is handled before the match.
             serde_json::json!({"kind": "media"})
         }

@@ -362,8 +362,16 @@ impl Hub {
                 viewport,
                 audio,
                 video_codec,
+                headless,
             } => {
-                self.handle_session_start(connection_id, target, viewport, audio, video_codec);
+                self.handle_session_start(
+                    connection_id,
+                    target,
+                    viewport,
+                    audio,
+                    video_codec,
+                    headless,
+                );
                 Ok(())
             }
             ClientMessage::RtcSignal { session_id, signal } => {
@@ -800,6 +808,7 @@ impl Hub {
         viewport: Viewport,
         audio: bool,
         video_codec: VideoCodec,
+        headless: bool,
     ) {
         let mut inner = self.lock();
         let reject = |inner: &HubInner, reason: &str| {
@@ -819,11 +828,11 @@ impl Hub {
             );
             return;
         };
-        if controller.info.role != Role::Controller {
-            return reject(&inner, "only a controller can start a session");
-        }
         let controller_info = controller.info.clone();
         let tenant = controller.tenant.clone();
+        if target == controller_info.id {
+            return reject(&inner, "cannot connect to yourself");
+        }
 
         // One session per controller: starting a new one ends the old one.
         let previous = controller.session.clone();
@@ -890,6 +899,7 @@ impl Hub {
             viewport: Some(viewport),
             audio,
             video_codec,
+            headless,
         };
         inner.peers[&controller_info.id]
             .link
@@ -1095,6 +1105,7 @@ mod tests {
                 },
                 audio: false,
                 video_codec: VideoCodec::H264,
+                headless: false,
             },
         )
         .unwrap();
@@ -1105,6 +1116,36 @@ mod tests {
             ServerMessage::SessionAccepted { session_id, .. } => Some(session_id.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn host_can_control_another_host_but_not_itself() {
+        let hub = hub();
+        let mac = TestDevice::new("MacBook", Role::Host);
+        let pc = TestDevice::new("Gaming PC", Role::Host);
+        let mut mac_sock = login(&hub, &mac);
+        let mut pc_sock = login(&hub, &pc);
+
+        // Self-connection is rejected.
+        start(&hub, &mac_sock, &mac);
+        let rejected = mac_sock.drain();
+        assert!(rejected
+            .iter()
+            .any(|m| matches!(m, ServerMessage::SessionRejected { .. })));
+
+        // Host-to-host session in the same tenant succeeds.
+        start(&hub, &mac_sock, &pc);
+        let mac_msgs = mac_sock.drain();
+        let pc_msgs = pc_sock.drain();
+        let mac_sid = accepted_session(&mac_msgs).expect("mac should receive SessionAccepted");
+        let pc_sid = accepted_session(&pc_msgs).expect("pc should receive SessionAccepted");
+        assert_eq!(mac_sid, pc_sid);
+        assert!(mac_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::SessionAccepted { is_host: false, .. })));
+        assert!(pc_msgs
+            .iter()
+            .any(|m| matches!(m, ServerMessage::SessionAccepted { is_host: true, .. })));
     }
 
     #[test]

@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 use waystone_proto::signal::{ByeReason, RtcSignal, SessionControl, TurnCredentials};
 use waystone_proto::{VideoCodec, Viewport};
 use waystone_rtc::engine::{sink, Engine, EngineConfig, Event, Role, TurnConfig};
+use waystone_rtc::tunnel::TunnelHost;
 
 use crate::capture::FrameSink;
 use crate::display::Display;
@@ -66,6 +67,7 @@ pub struct Request {
     pub viewport: Option<Viewport>,
     pub audio: bool,
     pub codec: VideoCodec,
+    pub headless: bool,
 }
 
 /// Host-side choices that do not come from the controller.
@@ -86,6 +88,7 @@ pub enum Outcome {
 }
 
 enum SessionBackend {
+    Headless,
     Direct {
         injector: Injector,
         mute: Option<SpeakerMute>,
@@ -110,6 +113,7 @@ pub struct Session {
     bitrate_budget: u32,
     relay_ceiling: Option<u32>,
     engine: Engine,
+    tunnel: TunnelHost,
     events: mpsc::UnboundedReceiver<Event>,
     sink: Arc<FrameSink>,
     backend: SessionBackend,
@@ -134,65 +138,87 @@ impl Session {
     ) -> Result<Session> {
         let (events_tx, events) = mpsc::unbounded_channel();
 
-        let (display, backend, engine_sink) = match mode {
-            SessionMode::Direct => {
-                let display = platform::main_display().context("no display is attached")?;
-                let injector = Injector::start(display);
-                let input = injector.sender();
-                let mute = options.mute_speakers.then(SpeakerMute::engage);
-                // Input skips the session loop: it goes straight to the injector
-                // thread from the engine's callback.
-                let engine_sink = sink(move |event| match event {
-                    Event::Input { data, .. } => input.submit(data),
-                    other => {
-                        let _ = events_tx.send(other);
-                    }
-                });
-                let backend = SessionBackend::Direct {
-                    injector,
-                    mute,
-                    capture: None,
-                    starting: None,
-                };
-                (display, backend, engine_sink)
-            }
-            #[cfg(windows)]
-            SessionMode::ConsoleWorker { state_dir } => {
-                let (worker, dead_rx) = platform::worker::WorkerSession::start(
-                    state_dir.clone(),
-                    options.mute_speakers,
-                )
-                .await
-                .context("starting privileged console worker")?;
-                let display = worker.display();
-                let input = worker.input_sender();
-                let engine_sink = sink(move |event| match event {
-                    Event::Input { data, .. } => input.submit(data),
-                    other => {
-                        let _ = events_tx.send(other);
-                    }
-                });
-                let backend = SessionBackend::Worker {
-                    worker: Arc::new(worker),
-                    capture_active: false,
-                    starting: None,
-                    dead_rx,
-                };
-                (display, backend, engine_sink)
+        let (display, backend, engine_sink) = if request.headless {
+            let display = platform::main_display().unwrap_or(Display {
+                id: 0,
+                origin: (0.0, 0.0),
+                size: (1920.0, 1080.0),
+                pixels: (1920, 1080),
+            });
+            let engine_sink = sink(move |event| {
+                if !matches!(event, Event::Input { .. }) {
+                    let _ = events_tx.send(event);
+                }
+            });
+            (display, SessionBackend::Headless, engine_sink)
+        } else {
+            match mode {
+                SessionMode::Direct => {
+                    let display = platform::main_display().context("no display is attached")?;
+                    let injector = Injector::start(display);
+                    let input = injector.sender();
+                    let mute = options.mute_speakers.then(SpeakerMute::engage);
+                    // Input skips the session loop: it goes straight to the injector
+                    // thread from the engine's callback.
+                    let engine_sink = sink(move |event| match event {
+                        Event::Input { data, .. } => input.submit(data),
+                        other => {
+                            let _ = events_tx.send(other);
+                        }
+                    });
+                    let backend = SessionBackend::Direct {
+                        injector,
+                        mute,
+                        capture: None,
+                        starting: None,
+                    };
+                    (display, backend, engine_sink)
+                }
+                #[cfg(windows)]
+                SessionMode::ConsoleWorker { state_dir } => {
+                    let (worker, dead_rx) = platform::worker::WorkerSession::start(
+                        state_dir.clone(),
+                        options.mute_speakers,
+                    )
+                    .await
+                    .context("starting privileged console worker")?;
+                    let display = worker.display();
+                    let input = worker.input_sender();
+                    let engine_sink = sink(move |event| match event {
+                        Event::Input { data, .. } => input.submit(data),
+                        other => {
+                            let _ = events_tx.send(other);
+                        }
+                    });
+                    let backend = SessionBackend::Worker {
+                        worker: Arc::new(worker),
+                        capture_active: false,
+                        starting: None,
+                        dead_rx,
+                    };
+                    (display, backend, engine_sink)
+                }
             }
         };
 
         let plan = plan(&display, request.viewport.as_ref(), options.bitrate_budget);
-        info!(
-            "session {} for {}: {}x{}@{} {} at {} kbit/s",
-            request.id,
-            request.controller,
-            plan.width,
-            plan.height,
-            plan.fps,
-            request.codec,
-            plan.bitrate / 1000
-        );
+        if request.headless {
+            info!(
+                "headless tunnel session {} for {}",
+                request.id, request.controller
+            );
+        } else {
+            info!(
+                "session {} for {}: {}x{}@{} {} at {} kbit/s",
+                request.id,
+                request.controller,
+                plan.width,
+                plan.height,
+                plan.fps,
+                request.codec,
+                plan.bitrate / 1000
+            );
+        }
 
         let mut config = EngineConfig::new(Role::Host, engine_sink)
             .with_video_codec(request.codec)
@@ -215,6 +241,7 @@ impl Session {
             .await
             .context("starting the transport")?;
         engine.set_video_bitrate(plan.bitrate);
+        let tunnel = TunnelHost::new(engine.clone());
 
         Ok(Session {
             id: request.id.clone(),
@@ -226,6 +253,7 @@ impl Session {
             relay_ceiling,
             sink: FrameSink::new(Some(engine.clone())),
             engine,
+            tunnel,
             events,
             backend,
             offer_applied: false,
@@ -328,6 +356,21 @@ impl Session {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
             match &mut self.backend {
+                SessionBackend::Headless => {
+                    tokio::select! {
+                        event = self.events.recv() => match event {
+                            Some(event) => if let Some(outcome) = self.on_event(event) {
+                                return outcome;
+                            },
+                            None => return Outcome::End(ByeReason::HostError),
+                        },
+                        _ = tick.tick() => {
+                            if let Some(outcome) = self.check_timers() {
+                                return outcome;
+                            }
+                        }
+                    }
+                }
                 SessionBackend::Direct {
                     capture, starting, ..
                 } => {
@@ -461,6 +504,9 @@ impl Session {
                     self.apply_bitrate(bitrate);
                 }
             }
+            Event::TunnelData(data) => {
+                self.tunnel.handle_frame(&data);
+            }
             Event::Closed(reason) => {
                 warn!("transport closed: {reason}");
                 return Some(Outcome::End(ByeReason::HostError));
@@ -483,9 +529,16 @@ impl Session {
             self.id
         );
         let Session {
-            engine, backend, ..
+            engine,
+            tunnel,
+            backend,
+            ..
         } = self;
+        tunnel.shutdown();
         match backend {
+            SessionBackend::Headless => {
+                engine.shutdown();
+            }
             SessionBackend::Direct {
                 injector,
                 mute,
@@ -535,6 +588,7 @@ impl Session {
         );
         let sink = self.sink.clone();
         match &mut self.backend {
+            SessionBackend::Headless => {}
             SessionBackend::Direct {
                 capture, starting, ..
             } => {
@@ -570,6 +624,7 @@ impl Session {
 
     fn capture_is_running(&self) -> bool {
         match &self.backend {
+            SessionBackend::Headless => false,
             SessionBackend::Direct { capture, .. } => capture.is_some(),
             #[cfg(windows)]
             SessionBackend::Worker { capture_active, .. } => *capture_active,
@@ -592,6 +647,7 @@ impl Session {
         self.keyframe_owed = false;
         self.last_keyframe = Some(Instant::now());
         match &self.backend {
+            SessionBackend::Headless => {}
             SessionBackend::Direct { capture, .. } => {
                 if let Some(capture) = capture {
                     capture.request_keyframe();
@@ -605,6 +661,7 @@ impl Session {
     fn apply_bitrate(&self, bitrate: u32) {
         self.engine.set_video_bitrate(bitrate);
         match &self.backend {
+            SessionBackend::Headless => {}
             SessionBackend::Direct { capture, .. } => {
                 if let Some(capture) = capture {
                     capture.set_bitrate(bitrate);
@@ -625,6 +682,7 @@ impl Session {
 
     fn apply_frame_rate(&self, fps: u32) {
         match &self.backend {
+            SessionBackend::Headless => {}
             SessionBackend::Direct { capture, .. } => {
                 if let Some(capture) = capture {
                     capture.set_frame_rate(fps);
@@ -647,6 +705,7 @@ impl Session {
         self.engine.set_video_bitrate(bitrate);
         let mut restart = false;
         match &mut self.backend {
+            SessionBackend::Headless => {}
             SessionBackend::Direct { capture, .. } => {
                 if let Some(active) = capture {
                     if !active.set_resolution(width, height, bitrate) {
@@ -673,6 +732,7 @@ impl Session {
 
     fn apply_audio(&self, enabled: bool) {
         match &self.backend {
+            SessionBackend::Headless => {}
             SessionBackend::Direct { capture, .. } => {
                 if let Some(capture) = capture {
                     capture.set_audio(enabled);
@@ -697,6 +757,16 @@ impl Session {
                 warn!("media path down for {:?}, giving up", since.elapsed());
                 return Some(Outcome::End(ByeReason::NetworkTimeout));
             }
+        }
+        if self.request.headless {
+            if self.connected_at.is_none() && self.started_at.elapsed() > CONNECT_TIMEOUT {
+                warn!(
+                    "connect-timeout after {:?} (headless tunnel), ending session",
+                    self.started_at.elapsed()
+                );
+                return Some(Outcome::End(ByeReason::NetworkTimeout));
+            }
+            return None;
         }
         let (video_frames, _) = self.sink.counts();
         if let Some((kind, reason)) = startup_watchdog(

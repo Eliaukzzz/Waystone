@@ -13,10 +13,12 @@ pub mod identity;
 pub mod input;
 pub mod pairing;
 pub mod signal;
+pub mod tunnel;
 
 pub use device::{DeviceId, DeviceInfo, Platform, Role, VideoCodec, Viewport};
 pub use pairing::PairingUri;
 pub use signal::{ClientMessage, RtcSignal, ServerMessage, SessionControl};
+pub use tunnel::TunnelFrame;
 
 /// Protocol version advertised during the handshake.
 ///

@@ -18,6 +18,8 @@ mod pacer;
 mod portmap;
 mod punch;
 pub mod stun;
+pub mod tunnel;
 pub mod turn;
 
 pub use engine::{Engine, EngineConfig, Event, Role, SessionOptions, VideoCodec};
+pub use tunnel::{ForwardStatus, TunnelClient, TunnelHost};
