@@ -1,14 +1,15 @@
-//! The `waystoned` binary: argument parsing and wiring of the three services.
+//! The `waystoned` binary: multi-tenant WSS signaling, TURN relay, and local CLI.
 //!
-//! `waystoned` (no subcommand) runs the daemon. `waystoned pair --role ...`
-//! mints a pairing URI straight from the data directory, for scripts that need
-//! to enroll devices without going through the panel.
+//! `waystoned` (no subcommand) runs the daemon. All administration happens
+//! locally through subcommands (`invite`, `pair`, `status`, `users`, `devices`,
+//! `tokens`) — no web UI or HTTP admin API is exposed.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -17,25 +18,25 @@ use tracing::{info, warn};
 
 use waystone_proto::device::Role;
 use waystone_proto::{DEFAULT_HTTPS_PORT, DEFAULT_TURN_PORT};
-use waystoned::auth::AdminAuth;
+use waystoned::control::{self, LiveSnapshot};
 use waystoned::http::{router, AppState};
 use waystoned::hub::{Hub, TurnConfig, TURN_CREDENTIAL_TTL};
 use waystoned::instance::{self, Instance};
-use waystoned::store::Store;
+use waystoned::store::{RevokeResult, Store, DEFAULT_INVITE_USES, DEFAULT_TENANT};
 
-/// Settings keys under which the daemon records what it advertises, so the
-/// `pair` subcommand produces the same URIs as the panel.
+/// Settings keys under which the daemon records what it advertises, so CLI
+/// subcommands produce the same URIs as the running daemon.
 const ENDPOINT_SETTING: &str = "endpoint";
 const TURN_ENDPOINT_SETTING: &str = "turn_endpoint";
 
-/// Self hosted signaling, relay and admin panel for Waystone.
+/// Self-hosted multi-tenant signaling and TURN relay for Waystone.
 #[derive(Parser, Debug)]
 #[command(name = "waystoned", version, about)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Directory holding the database, certificate, key and TURN secret.
+    /// Directory holding the database, certificate, key, TURN secret and control socket.
     #[arg(
         long,
         env = "WAYSTONE_DATA_DIR",
@@ -54,7 +55,7 @@ struct Args {
     #[arg(long, env = "WAYSTONE_TURN_ENDPOINT", global = true)]
     turn_endpoint: Option<String>,
 
-    /// Address of the HTTPS listener carrying the panel and the signaling socket.
+    /// Address of the HTTPS/WSS signaling listener (`/ws` only).
     #[arg(long, env = "WAYSTONE_LISTEN", default_value_t = SocketAddr::from(([0, 0, 0, 0], DEFAULT_HTTPS_PORT)))]
     listen: SocketAddr,
 
@@ -97,15 +98,126 @@ struct Args {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Print a one-time pairing URI for a new device and exit.
+    /// Mint a shareable invite URI for a user (auto-creates the user if needed).
     ///
-    /// Reads the data directory directly, so it needs no admin password; it
-    /// works whether or not the daemon is running (start it once first so the
-    /// instance exists). Honors `WAYSTONE_PAIR_TTL` like the panel.
+    /// A single invite URI enrolls both hosts and controllers into that user's
+    /// isolated pool — send one link to a friend and they can pair their PC and
+    /// phone without extra configuration.
+    Invite {
+        /// User (tenant) name, e.g. `alice` or `bob`.
+        user: String,
+        /// Maximum number of devices this invite link can enroll.
+        #[arg(long, default_value_t = DEFAULT_INVITE_USES)]
+        uses: u32,
+        /// Lifetime of the invite link, e.g. `30m`, `24h`, `7d` (default: 24h).
+        #[arg(long, value_parser = parse_duration)]
+        ttl: Option<Duration>,
+        /// Also render a scannable QR code in the terminal.
+        #[arg(long, default_value_t = false)]
+        qr: bool,
+    },
+
+    /// Mint a single-use, role-locked pairing URI for one device.
     Pair {
         /// Role the enrolled device gets.
         #[arg(long, value_enum)]
         role: RoleArg,
+        /// User (tenant) that owns the device (default: `default`).
+        #[arg(long, default_value = DEFAULT_TENANT)]
+        user: String,
+        /// Lifetime of the pairing token, e.g. `10m`, `1h` (default: 10m).
+        #[arg(long, value_parser = parse_duration)]
+        ttl: Option<Duration>,
+        /// Also render a scannable QR code in the terminal.
+        #[arg(long, default_value_t = false)]
+        qr: bool,
+    },
+
+    /// Show instance status, counts, and live sessions (if the daemon is running).
+    Status,
+
+    /// List all users (shorthand for `user list`).
+    Users,
+
+    /// Manage users (isolated device pools).
+    User {
+        #[command(subcommand)]
+        action: UserAction,
+    },
+
+    /// List paired devices (shorthand for `device list`).
+    Devices {
+        /// Filter by user name.
+        #[arg(long)]
+        user: Option<String>,
+    },
+
+    /// Manage paired devices.
+    Device {
+        #[command(subcommand)]
+        action: DeviceAction,
+    },
+
+    /// List active pairing and invite tokens (shorthand for `token list`).
+    Tokens {
+        /// Filter by user name.
+        #[arg(long)]
+        user: Option<String>,
+    },
+
+    /// Manage active pairing and invite tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum UserAction {
+    /// List all users.
+    List,
+    /// Create a user explicitly.
+    Add {
+        /// User name.
+        user: String,
+    },
+    /// Remove a user together with all of their devices and tokens.
+    #[command(alias = "rm", alias = "delete")]
+    Remove {
+        /// User name.
+        user: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DeviceAction {
+    /// List paired devices.
+    List {
+        /// Filter by user name.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Revoke a device by exact ID or unique prefix.
+    #[command(alias = "rm", alias = "remove")]
+    Revoke {
+        /// Device ID (or unique prefix).
+        id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum TokenAction {
+    /// List active (unexpired, unused) tokens.
+    List {
+        /// Filter by user name.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Revoke a token by exact value or unique prefix.
+    #[command(alias = "rm", alias = "remove")]
+    Revoke {
+        /// Token (or unique prefix).
+        token: String,
     },
 }
 
@@ -125,7 +237,8 @@ impl From<RoleArg> for Role {
 }
 
 fn main() -> Result<()> {
-    // Logs go to stderr so `waystoned pair` leaves only the URI on stdout.
+    // Logs go to stderr so `waystoned pair` / `waystoned invite` leave only the
+    // URI on stdout when `--qr` is not passed.
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -135,8 +248,36 @@ fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    match args.command {
-        Some(Command::Pair { role }) => pair(&args, role.into()),
+    match args.command.as_ref() {
+        Some(Command::Invite {
+            user,
+            uses,
+            ttl,
+            qr,
+        }) => mint_uri(&args, user, None, *uses, *ttl, *qr),
+        Some(Command::Pair {
+            role,
+            user,
+            ttl,
+            qr,
+        }) => mint_uri(&args, user, Some((*role).into()), 1, *ttl, *qr),
+        Some(Command::Status) => cmd_status(&args),
+        Some(Command::Users) => cmd_user_list(&args),
+        Some(Command::User { action }) => match action {
+            UserAction::List => cmd_user_list(&args),
+            UserAction::Add { user } => cmd_user_add(&args, user),
+            UserAction::Remove { user } => cmd_user_remove(&args, user),
+        },
+        Some(Command::Devices { user }) => cmd_device_list(&args, user.as_deref()),
+        Some(Command::Device { action }) => match action {
+            DeviceAction::List { user } => cmd_device_list(&args, user.as_deref()),
+            DeviceAction::Revoke { id } => cmd_device_revoke(&args, id),
+        },
+        Some(Command::Tokens { user }) => cmd_token_list(&args, user.as_deref()),
+        Some(Command::Token { action }) => match action {
+            TokenAction::List { user } => cmd_token_list(&args, user.as_deref()),
+            TokenAction::Revoke { token } => cmd_token_revoke(&args, token),
+        },
         None => tokio::runtime::Runtime::new()
             .context("starting the async runtime")?
             .block_on(serve(args)),
@@ -150,8 +291,8 @@ struct Advertised {
     lan_ip: Option<String>,
 }
 
-/// Resolves what to advertise: explicit flags first, then (for `pair`) what
-/// the daemon recorded, then the detected LAN address.
+/// Resolves what to advertise: explicit flags first, then (for CLI commands)
+/// what the daemon recorded, then the detected LAN address.
 fn advertised(args: &Args, store: Option<&Store>) -> Result<Advertised> {
     let recorded = |key: &str| -> Result<Option<String>> {
         match store {
@@ -168,7 +309,7 @@ fn advertised(args: &Args, store: Option<&Store>) -> Result<Advertised> {
         None => recorded(TURN_ENDPOINT_SETTING)?,
     };
 
-    // The relay address only matters to the daemon, not to `pair`.
+    // The relay address only matters to the daemon, not to CLI subcommands.
     let needs_relay_ip = store.is_none() && args.turn_public_ip.is_none();
     let needs_lan = endpoint.is_none() || turn_endpoint.is_none() || needs_relay_ip;
     let lan_ip = if needs_lan {
@@ -197,7 +338,7 @@ fn advertised(args: &Args, store: Option<&Store>) -> Result<Advertised> {
     })
 }
 
-fn pair(args: &Args, role: Role) -> Result<()> {
+fn open_existing(args: &Args) -> Result<(Instance, Store)> {
     let initialized =
         instance::cert_path(&args.data_dir).exists() && instance::key_path(&args.data_dir).exists();
     if !initialized {
@@ -209,16 +350,267 @@ fn pair(args: &Args, role: Role) -> Result<()> {
     let instance = Instance::load_or_create(&args.data_dir, &[])?;
     let store = Store::open(Store::default_path(&args.data_dir))?;
     store.ensure_instance(&instance.server_id, &instance.fingerprint)?;
+    Ok((instance, store))
+}
+
+fn mint_uri(
+    args: &Args,
+    user: &str,
+    role: Option<Role>,
+    max_uses: u32,
+    ttl: Option<Duration>,
+    show_qr: bool,
+) -> Result<()> {
+    let (instance, store) = open_existing(args)?;
     let advertised = advertised(args, Some(&store))?;
     let uri = waystoned::pairing::create(
         &store,
-        &advertised.endpoint,
-        &advertised.turn_endpoint,
-        &instance.fingerprint,
-        role,
+        waystoned::pairing::MintRequest {
+            endpoint: &advertised.endpoint,
+            turn: &advertised.turn_endpoint,
+            fingerprint: &instance.fingerprint,
+            tenant: user,
+            role,
+            max_uses,
+            ttl,
+        },
     )?;
-    println!("{}", uri.to_uri());
+    let rendered = uri.to_uri();
+    if show_qr {
+        let qr = waystoned::pairing::qr_terminal(&rendered)?;
+        println!("{qr}");
+    }
+    println!("{rendered}");
     Ok(())
+}
+
+fn cmd_status(args: &Args) -> Result<()> {
+    let (instance, store) = open_existing(args)?;
+    let advertised = advertised(args, Some(&store))?;
+    let live = control::query_live(&args.data_dir)?;
+    let tenants = store.tenants()?;
+    let devices = store.devices()?;
+    let active_tokens = store.active_tokens(None)?;
+
+    println!(
+        "Daemon:      {}",
+        if live.is_some() { "running" } else { "stopped" }
+    );
+    println!("Signaling:   wss://{}/ws", advertised.endpoint);
+    println!("STUN/TURN:   {}", advertised.turn_endpoint);
+    println!("Fingerprint: {}", instance.fingerprint);
+    println!("Users:       {}", tenants.len());
+    if let Some(live) = &live {
+        println!(
+            "Devices:     {} paired, {} online",
+            devices.len(),
+            live.connected.len()
+        );
+        println!("Sessions:    {} active", live.sessions.len());
+        println!("Tokens:      {} active", active_tokens.len());
+        if !live.sessions.is_empty() {
+            println!();
+            println!("{:<16} {:<20} {:<20} SESSION", "USER", "CONTROLLER", "HOST");
+            for session in &live.sessions {
+                println!(
+                    "{:<16} {:<20} {:<20} {}",
+                    session.tenant,
+                    truncate(&session.controller_name, 20),
+                    truncate(&session.host_name, 20),
+                    &session.session_id[..session.session_id.len().min(12)],
+                );
+            }
+        }
+    } else {
+        println!("Devices:     {} paired", devices.len());
+        println!("Tokens:      {} active", active_tokens.len());
+    }
+    Ok(())
+}
+
+fn cmd_user_list(args: &Args) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    let tenants = store.tenants()?;
+    let live = control::query_live(&args.data_dir)?;
+    let mut online_by_tenant: HashMap<String, usize> = HashMap::new();
+    if let Some(live) = &live {
+        for presence in live.connected.values() {
+            *online_by_tenant.entry(presence.tenant.clone()).or_default() += 1;
+        }
+    }
+    if tenants.is_empty() {
+        println!("No users yet. Run `waystoned invite <user>` to onboard someone.");
+        return Ok(());
+    }
+    println!(
+        "{:<18} {:<8} {:<8} {:<8}",
+        "USER", "DEVICES", "ONLINE", "TOKENS"
+    );
+    for tenant in tenants {
+        let online = if live.is_some() {
+            online_by_tenant
+                .get(&tenant.name)
+                .copied()
+                .unwrap_or(0)
+                .to_string()
+        } else {
+            "-".to_string()
+        };
+        println!(
+            "{:<18} {:<8} {:<8} {:<8}",
+            tenant.name, tenant.device_count, online, tenant.active_token_count
+        );
+    }
+    Ok(())
+}
+
+fn cmd_user_add(args: &Args, user: &str) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    let normalized = store.ensure_tenant(user)?;
+    println!("Added user `{normalized}`.");
+    Ok(())
+}
+
+fn cmd_user_remove(args: &Args, user: &str) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    let normalized = waystoned::store::normalize_tenant(user)?;
+    if !store.remove_tenant(&normalized)? {
+        bail!("user `{normalized}` not found");
+    }
+    let kicked = control::notify_refresh(&args.data_dir)?;
+    if kicked {
+        println!("Removed user `{normalized}` and disconnected active devices.");
+    } else {
+        println!("Removed user `{normalized}`.");
+    }
+    Ok(())
+}
+
+fn cmd_device_list(args: &Args, user: Option<&str>) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    let devices = match user {
+        Some(user) => store.devices_for_tenant(user)?,
+        None => store.devices()?,
+    };
+    if devices.is_empty() {
+        println!("No paired devices.");
+        return Ok(());
+    }
+    let live: Option<LiveSnapshot> = control::query_live(&args.data_dir)?;
+    println!(
+        "{:<14} {:<18} {:<10} {:<10} {:<10} {:<8} {:<14} LAST SEEN",
+        "USER", "NAME", "ROLE", "PLATFORM", "STATE", "RTT", "ID"
+    );
+    let now = unix_now();
+    for device in devices {
+        let (state, rtt) = match live
+            .as_ref()
+            .and_then(|snap| snap.connected.get(device.info.id.as_str()))
+        {
+            Some(presence) => {
+                let state = if presence.busy {
+                    "in-session"
+                } else {
+                    "online"
+                };
+                let rtt = presence
+                    .rtt_ms
+                    .map(|ms| format!("{ms}ms"))
+                    .unwrap_or_else(|| "-".to_string());
+                (state, rtt)
+            }
+            None => (
+                if live.is_some() { "offline" } else { "-" },
+                "-".to_string(),
+            ),
+        };
+        let last_seen = device
+            .last_seen_at
+            .map(|ts| format_age(now.saturating_sub(ts)))
+            .unwrap_or_else(|| "never".to_string());
+        println!(
+            "{:<14} {:<18} {:<10} {:<10} {:<10} {:<8} {:<14} {}",
+            truncate(&device.tenant, 14),
+            truncate(&device.info.name, 18),
+            device.info.role,
+            device.info.platform.label(),
+            state,
+            rtt,
+            truncate(device.info.id.as_str(), 12),
+            last_seen
+        );
+    }
+    Ok(())
+}
+
+fn cmd_device_revoke(args: &Args, id_prefix: &str) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    match store.remove_device_by_prefix(id_prefix)? {
+        RevokeResult::Removed(id) => {
+            let kicked = control::notify_refresh(&args.data_dir)?;
+            if kicked {
+                println!("Revoked device `{id}` and disconnected it.");
+            } else {
+                println!("Revoked device `{id}`.");
+            }
+            Ok(())
+        }
+        RevokeResult::NotFound => bail!("no device matches `{id_prefix}`"),
+        RevokeResult::Ambiguous(matches) => bail!(
+            "prefix `{id_prefix}` matches multiple devices: {}",
+            matches.join(", ")
+        ),
+    }
+}
+
+fn cmd_token_list(args: &Args, user: Option<&str>) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    let tokens = store.active_tokens(user)?;
+    if tokens.is_empty() {
+        println!("No active tokens.");
+        return Ok(());
+    }
+    let now = unix_now();
+    println!(
+        "{:<14} {:<12} {:<10} {:<12} TOKEN",
+        "USER", "ROLE", "USES", "EXPIRES IN"
+    );
+    for token in tokens {
+        let role = token
+            .role
+            .map(|r| r.to_string())
+            .unwrap_or_else(|| "any (invite)".to_string());
+        let uses = format!("{}/{}", token.uses, token.max_uses);
+        let remaining = format_duration(token.expires_at.saturating_sub(now));
+        println!(
+            "{:<14} {:<12} {:<10} {:<12} {}",
+            truncate(&token.tenant, 14),
+            role,
+            uses,
+            remaining,
+            truncate(&token.token, 12),
+        );
+    }
+    Ok(())
+}
+
+fn cmd_token_revoke(args: &Args, prefix: &str) -> Result<()> {
+    let (_, store) = open_existing(args)?;
+    match store.revoke_token_by_prefix(prefix)? {
+        RevokeResult::Removed(token) => {
+            println!("Revoked token `{}`.", truncate(&token, 12));
+            Ok(())
+        }
+        RevokeResult::NotFound => bail!("no token matches `{prefix}`"),
+        RevokeResult::Ambiguous(matches) => bail!(
+            "prefix `{prefix}` matches multiple tokens: {}",
+            matches
+                .iter()
+                .map(|t| truncate(t, 12))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 async fn serve(args: Args) -> Result<()> {
@@ -226,7 +618,7 @@ async fn serve(args: Args) -> Result<()> {
         .with_context(|| format!("creating {}", args.data_dir.display()))?;
     let advertised = advertised(&args, None)?;
     info!(
-        "advertising signaling {} and relay {}",
+        "advertising signaling wss://{}/ws and relay {}",
         advertised.endpoint, advertised.turn_endpoint
     );
 
@@ -250,29 +642,20 @@ async fn serve(args: Args) -> Result<()> {
         Some(start_turn(&args, &advertised, &cancel)?)
     };
 
-    let auth = Arc::new(AdminAuth::load(store.clone())?);
-    if !auth.is_claimed() {
-        info!(
-            "instance is unclaimed: open https://{}/ to set the admin password",
-            advertised.endpoint
-        );
-    }
-    let state = AppState {
-        store: store.clone(),
-        hub: Hub::new(instance.server_id.clone(), store.clone())?.with_turn(turn),
-        auth,
-        fingerprint: instance.fingerprint.clone(),
-        endpoint: advertised.endpoint.clone(),
-        turn_endpoint: advertised.turn_endpoint.clone(),
-    };
+    let hub = Hub::new(instance.server_id.clone(), store.clone())?.with_turn(turn);
+    control::spawn(&args.data_dir, hub.clone(), cancel.clone())?;
+    spawn_maintenance(store.clone(), hub.clone(), cancel.clone());
 
-    spawn_token_pruner(store.clone(), cancel.clone());
+    let state = AppState {
+        hub,
+        endpoint: advertised.endpoint.clone(),
+    };
 
     let tls = waystoned::tls::config(&instance).await?;
     let server = axum_server::bind_rustls(args.listen, tls)
         .serve(router(state).into_make_service_with_connect_info::<SocketAddr>());
 
-    info!("admin panel and signaling on https://{}", args.listen);
+    info!("signaling on wss://{}/ws (no web UI exposed)", args.listen);
     tokio::select! {
         result = server => result.context("https server failed")?,
         _ = shutdown_signal() => {
@@ -374,14 +757,58 @@ fn parse_port_range(text: &str) -> Result<RangeInclusive<u16>, String> {
     Ok(low..=high)
 }
 
-fn spawn_token_pruner(store: Arc<Store>, cancel: CancellationToken) {
+/// Parses human-friendly durations like `30s`, `10m`, `24h`, `7d`, or raw seconds.
+fn parse_duration(text: &str) -> Result<Duration, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty".into());
+    }
+    let (num, multiplier) = if let Some(v) = trimmed.strip_suffix('s') {
+        (v, 1u64)
+    } else if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3600u64)
+    } else if let Some(v) = trimmed.strip_suffix('d') {
+        (v, 86_400u64)
+    } else {
+        (trimmed, 1u64)
+    };
+    let value: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration {text:?} (use e.g. 10m, 24h, 7d)"))?;
+    let seconds = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("duration {text:?} is too large"))?;
+    if seconds == 0 {
+        return Err("duration must be at least 1 second".into());
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+/// Runs periodic token pruning and watches SQLite `data_version` as a fallback
+/// sync in case the database was modified without hitting the control socket.
+fn spawn_maintenance(store: Arc<Store>, hub: Hub, cancel: CancellationToken) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(300));
+        let mut prune_tick = tokio::time::interval(Duration::from_secs(300));
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(5));
+        let mut last_version = store.data_version().unwrap_or(0);
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
+                _ = prune_tick.tick() => {
                     if let Err(error) = store.prune_tokens() {
                         warn!("pruning pairing tokens failed: {error}");
+                    }
+                }
+                _ = sync_tick.tick() => {
+                    if let Ok(version) = store.data_version() {
+                        if version != last_version {
+                            last_version = version;
+                            if let Err(error) = hub.refresh_devices() {
+                                warn!("refreshing devices after external update failed: {error}");
+                            }
+                        }
                     }
                 }
                 _ = cancel.cancelled() => break,
@@ -390,6 +817,57 @@ fn spawn_token_pruner(store: Arc<Store>, cancel: CancellationToken) {
     });
 }
 
+fn truncate(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        value.chars().take(max).collect()
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn format_duration(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3600)
+    } else if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_age(secs: u64) -> String {
+    if secs < 5 {
+        "just now".to_string()
+    } else {
+        format!("{} ago", format_duration(secs))
+    }
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_human_durations() {
+        assert_eq!(parse_duration("90").unwrap(), Duration::from_secs(90));
+        assert_eq!(parse_duration("30s").unwrap(), Duration::from_secs(30));
+        assert_eq!(parse_duration("10m").unwrap(), Duration::from_secs(600));
+        assert_eq!(parse_duration("24h").unwrap(), Duration::from_secs(86_400));
+        assert_eq!(parse_duration("7d").unwrap(), Duration::from_secs(604_800));
+        assert!(parse_duration("0s").is_err());
+        assert!(parse_duration("abc").is_err());
+    }
 }

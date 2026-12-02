@@ -25,11 +25,13 @@ use waystone_proto::identity::{encode_public_key, Challenge, Identity};
 use waystone_proto::pairing::PairingUri;
 use waystone_proto::signal::{ClientMessage, ServerMessage};
 
-use waystoned::auth::AdminAuth;
+use tokio_util::sync::CancellationToken;
+
+use waystoned::control;
 use waystoned::http::{router, AppState};
 use waystoned::hub::Hub;
 use waystoned::instance::Instance;
-use waystoned::store::Store;
+use waystoned::store::{Store, DEFAULT_TENANT};
 
 /// Serializes the integration tests.
 ///
@@ -84,13 +86,12 @@ impl TestServer {
 
         let endpoint = format!("127.0.0.1:{}", addr.port());
         let turn = String::from("127.0.0.1:3478");
+        let hub = Hub::new(instance.server_id.clone(), store.clone()).unwrap();
+        let cancel = CancellationToken::new();
+        control::spawn(&dir, hub.clone(), cancel).unwrap();
         let state = AppState {
-            store: store.clone(),
-            hub: Hub::new(instance.server_id.clone(), store.clone()).unwrap(),
-            auth: Arc::new(AdminAuth::load(store.clone()).unwrap()),
-            fingerprint: instance.fingerprint.clone(),
+            hub,
             endpoint: endpoint.clone(),
-            turn_endpoint: turn.clone(),
         };
 
         let tls = waystoned::tls::config(&instance).await.unwrap();
@@ -208,50 +209,47 @@ impl TestServer {
         }
     }
 
-    /// Claims the instance and returns the session cookie pair (`name=value`).
-    async fn claim(&self, password: &str) -> String {
-        let response = self
-            .http("POST", "/claim", &[FORM], &format!("password={password}"))
-            .await;
-        assert_eq!(response.status, 303, "claim: {}", response.body);
-        response.session_cookie().expect("claim sets the cookie")
-    }
-
     fn pairing_uri(&self, role: Role) -> PairingUri {
         waystoned::pairing::create(
             &self.store,
-            &self.endpoint,
-            &self.turn,
-            &self.fingerprint,
-            role,
+            waystoned::pairing::MintRequest {
+                endpoint: &self.endpoint,
+                turn: &self.turn,
+                fingerprint: &self.fingerprint,
+                tenant: DEFAULT_TENANT,
+                role: Some(role),
+                max_uses: 1,
+                ttl: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn invite_uri(&self, tenant: &str, uses: u32) -> PairingUri {
+        waystoned::pairing::create(
+            &self.store,
+            waystoned::pairing::MintRequest {
+                endpoint: &self.endpoint,
+                turn: &self.turn,
+                fingerprint: &self.fingerprint,
+                tenant,
+                role: None,
+                max_uses: uses,
+                ttl: None,
+            },
         )
         .unwrap()
     }
 }
 
-const FORM: (&str, &str) = ("Content-Type", "application/x-www-form-urlencoded");
 const JSON: (&str, &str) = ("Content-Type", "application/json");
 
 struct HttpResponse {
     status: u16,
+    #[allow(dead_code)]
     headers: Vec<(String, String)>,
+    #[allow(dead_code)]
     body: String,
-}
-
-impl HttpResponse {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    fn session_cookie(&self) -> Option<String> {
-        let cookie = self.header("set-cookie")?;
-        assert!(cookie.contains("HttpOnly") && cookie.contains("Secure"));
-        assert!(cookie.contains("SameSite=Strict"));
-        cookie.split(';').next().map(str::to_string)
-    }
 }
 
 /// One enrolled device, with its key material.
@@ -634,19 +632,16 @@ async fn pairing_token_is_single_use_over_the_wire() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn admin_api_requires_a_session() {
+async fn web_panel_and_admin_routes_are_not_exposed() {
     let _guard = test_lock();
     let server = TestServer::start().await;
 
-    let panel = server.http("GET", "/", &[], "").await;
-    assert_eq!(panel.status, 200);
-    assert!(
-        panel.body.contains("action=\"/claim\""),
-        "unclaimed panel offers the claim form"
-    );
-    assert!(panel.header("content-security-policy").is_some());
-
     for (method, path, body) in [
+        ("GET", "/", ""),
+        ("GET", "/panel.js", ""),
+        ("POST", "/claim", "password=secretpassword"),
+        ("POST", "/login", "password=secretpassword"),
+        ("POST", "/logout", ""),
         ("GET", "/api/status", ""),
         ("GET", "/api/devices", ""),
         ("POST", "/api/pair", r#"{"role":"host"}"#),
@@ -654,111 +649,12 @@ async fn admin_api_requires_a_session() {
         ("GET", "/pair/0123456789abcdef0123456789abcdef", ""),
     ] {
         let response = server.http(method, path, &[JSON], body).await;
-        assert_eq!(response.status, 401, "{method} {path} must need a login");
+        assert_eq!(
+            response.status, 404,
+            "{method} {path} must not be exposed (got {})",
+            response.status
+        );
     }
-    // A forged cookie does not help.
-    let response = server
-        .http(
-            "GET",
-            "/api/status",
-            &[("Cookie", "__Host-waystone_session=deadbeef")],
-            "",
-        )
-        .await;
-    assert_eq!(response.status, 401);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn claim_is_one_shot_and_gates_the_api() {
-    let _guard = test_lock();
-    let server = TestServer::start().await;
-    let cookie = server.claim("first-password").await;
-
-    // A second claim is refused right away, without a restart.
-    let again = server
-        .http("POST", "/claim", &[FORM], "password=second-password")
-        .await;
-    assert_eq!(again.status, 409);
-    let panel = server.http("GET", "/", &[], "").await;
-    assert!(
-        panel.body.contains("action=\"/login\""),
-        "claimed panel asks for a login"
-    );
-
-    let wrong = server
-        .http("POST", "/login", &[FORM], "password=second-password")
-        .await;
-    assert_eq!(wrong.status, 401);
-    assert!(wrong.header("set-cookie").is_none());
-    let right = server
-        .http("POST", "/login", &[FORM], "password=first-password")
-        .await;
-    assert_eq!(right.status, 303);
-    assert!(right.session_cookie().is_some());
-
-    let status = server
-        .http("GET", "/api/status", &[("Cookie", &cookie)], "")
-        .await;
-    assert_eq!(status.status, 200, "{}", status.body);
-    assert!(status.body.contains(&server.fingerprint));
-
-    let pair = server
-        .http(
-            "POST",
-            "/api/pair",
-            &[("Cookie", &cookie), JSON],
-            r#"{"role":"controller"}"#,
-        )
-        .await;
-    assert_eq!(pair.status, 200, "{}", pair.body);
-    assert!(pair.body.contains("waystone://pair?"));
-
-    // Cross-site writes are refused even with the cookie attached.
-    let forged = server
-        .http(
-            "POST",
-            "/api/pair",
-            &[
-                ("Cookie", &cookie),
-                ("Origin", "https://evil.example"),
-                JSON,
-            ],
-            r#"{"role":"host"}"#,
-        )
-        .await;
-    assert_eq!(forged.status, 403);
-    let same_origin = format!("https://127.0.0.1:{}", server.addr.port());
-    let allowed = server
-        .http(
-            "POST",
-            "/api/pair",
-            &[("Cookie", &cookie), ("Origin", &same_origin), JSON],
-            r#"{"role":"host"}"#,
-        )
-        .await;
-    assert_eq!(allowed.status, 200);
-
-    // Values reflected into HTML are validated and escaped.
-    let reflected = server
-        .http(
-            "GET",
-            "/pair/%3Cscript%3Ealert(1)%3C%2Fscript%3E",
-            &[("Cookie", &cookie)],
-            "",
-        )
-        .await;
-    assert_eq!(reflected.status, 400);
-    assert!(!reflected.body.contains("<script>"));
-
-    // Logging out kills the session server side.
-    let logout = server
-        .http("POST", "/logout", &[("Cookie", &cookie)], "")
-        .await;
-    assert_eq!(logout.status, 303);
-    let after = server
-        .http("GET", "/api/status", &[("Cookie", &cookie)], "")
-        .await;
-    assert_eq!(after.status, 401);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -783,10 +679,9 @@ async fn websocket_from_a_foreign_origin_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revoking_a_device_kicks_its_live_socket() {
+async fn revoking_a_device_via_cli_and_control_socket_kicks_live_socket() {
     let _guard = test_lock();
     let server = TestServer::start().await;
-    let cookie = server.claim("first-password").await;
 
     // Pair and authenticate on one socket.
     let phone = Client::new("iPhone", Platform::Ios);
@@ -824,15 +719,15 @@ async fn revoking_a_device_kicks_its_live_socket() {
         }
     }
 
-    let response = server
-        .http(
-            "DELETE",
-            &format!("/api/devices/{}", phone.info.id),
-            &[("Cookie", &cookie)],
-            "",
-        )
-        .await;
-    assert_eq!(response.status, 204);
+    // Live status reports the connected device via the local control socket.
+    let live = control::query_live(&server._dir)
+        .unwrap()
+        .expect("daemon live");
+    assert!(live.connected.contains_key(phone.info.id.as_str()));
+
+    // Simulate CLI revoke: remove from SQLite and notify the daemon over control.sock.
+    assert!(server.store.remove_device(&phone.info.id).unwrap());
+    assert!(control::notify_refresh(&server._dir).unwrap());
 
     loop {
         match next_message(&mut rx).await {
@@ -854,4 +749,136 @@ async fn revoking_a_device_kicks_its_live_socket() {
     .await;
     assert!(closed.is_ok(), "the revoked socket must be closed");
     assert!(server.store.device(&phone.info.id).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_tenant_invite_isolation_and_user_removal() {
+    let _guard = test_lock();
+    let server = TestServer::start().await;
+
+    // One invite URI per user enrolls both a host and a controller.
+    let alice_invite = server.invite_uri("alice", 3);
+    let bob_invite = server.invite_uri("bob", 3);
+
+    let mut alice_host = Client::new("Alice PC", Platform::Windows);
+    alice_host.info.role = Role::Host;
+    let alice_phone = Client::new("Alice iPhone", Platform::Ios);
+
+    let mut bob_host = Client::new("Bob Mac", Platform::Macos);
+    bob_host.info.role = Role::Host;
+    let bob_phone = Client::new("Bob Android", Platform::Android);
+
+    async fn enroll_and_auth(
+        server: &TestServer,
+        client: &Client,
+        token: String,
+    ) -> (
+        futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        futures_util::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        >,
+        Vec<waystone_proto::signal::PeerState>,
+    ) {
+        let (mut tx, mut rx) = server.connect().await;
+        let challenge = match next_message(&mut rx).await {
+            ServerMessage::Challenge {
+                nonce, server_id, ..
+            } => Challenge { nonce, server_id },
+            other => panic!("expected challenge, got {other:?}"),
+        };
+        for message in [
+            ClientMessage::PairRequest {
+                token,
+                device: client.info.clone(),
+            },
+            ClientMessage::Auth {
+                identity: client.identity(),
+                signature: client.sign(&challenge),
+                protocol_version: waystone_proto::PROTOCOL_VERSION,
+                name: client.info.name.clone(),
+            },
+        ] {
+            tx.send(tokio_tungstenite::tungstenite::Message::Text(
+                message.to_json().into(),
+            ))
+            .await
+            .unwrap();
+        }
+        let peers = loop {
+            match next_message(&mut rx).await {
+                ServerMessage::AuthOk { peers, .. } => break peers,
+                ServerMessage::PairAccepted { .. } | ServerMessage::PeerUpdate { .. } => {}
+                other => panic!("expected AuthOk, got {other:?}"),
+            }
+        };
+        (tx, rx, peers)
+    }
+
+    let (_ah_tx, mut ah_rx, _) =
+        enroll_and_auth(&server, &alice_host, alice_invite.token.clone()).await;
+    let (_ap_tx, mut ap_rx, alice_peers) =
+        enroll_and_auth(&server, &alice_phone, alice_invite.token.clone()).await;
+    let (_bh_tx, _bh_rx, _) = enroll_and_auth(&server, &bob_host, bob_invite.token.clone()).await;
+    let (mut bp_tx, mut bp_rx, bob_peers) =
+        enroll_and_auth(&server, &bob_phone, bob_invite.token.clone()).await;
+
+    // Each tenant only sees its own host.
+    assert_eq!(alice_peers.len(), 1);
+    assert_eq!(alice_peers[0].device.id, alice_host.info.id);
+    assert_eq!(alice_peers[0].device.role, Role::Host);
+    assert_eq!(bob_peers.len(), 1);
+    assert_eq!(bob_peers[0].device.id, bob_host.info.id);
+    assert_eq!(bob_peers[0].device.role, Role::Host);
+
+    // Bob attempting to connect to Alice's online host is rejected as offline.
+    bp_tx
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            ClientMessage::SessionStart {
+                target: alice_host.info.id.clone(),
+                viewport: Viewport {
+                    width: 1920,
+                    height: 1080,
+                    dpi: 300,
+                    fps: 60,
+                },
+                audio: false,
+                video_codec: waystone_proto::VideoCodec::H264,
+            }
+            .to_json()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    loop {
+        match next_message(&mut bp_rx).await {
+            ServerMessage::SessionRejected { reason } => {
+                assert_eq!(reason, "the host is offline");
+                break;
+            }
+            ServerMessage::PeerUpdate { .. } => {}
+            other => panic!("expected SessionRejected, got {other:?}"),
+        }
+    }
+
+    // Removing tenant `alice` kicks Alice's live sockets while keeping Bob online.
+    assert!(server.store.remove_tenant("alice").unwrap());
+    assert!(control::notify_refresh(&server._dir).unwrap());
+    for rx in [&mut ah_rx, &mut ap_rx] {
+        loop {
+            match next_message(rx).await {
+                ServerMessage::AuthRejected { .. } => break,
+                ServerMessage::PeerUpdate { .. } => {}
+                other => panic!("expected AuthRejected, got {other:?}"),
+            }
+        }
+    }
+    let live = control::query_live(&server._dir).unwrap().unwrap();
+    assert_eq!(live.connected.len(), 2);
+    assert!(live
+        .connected
+        .values()
+        .all(|presence| presence.tenant == "bob"));
 }

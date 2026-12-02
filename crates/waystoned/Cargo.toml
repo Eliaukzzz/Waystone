@@ -1,6 +1,6 @@
 [package]
 name = "waystoned"
-description = "All-in-one self-hosted Waystone daemon: admin panel, signaling and TURN"
+description = "All-in-one self-hosted Waystone daemon: multi-tenant signaling and TURN"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,6 @@ path = "src/main.rs"
 [dependencies]
 waystone-proto = { path = "../waystone-proto" }
 anyhow = { workspace = true }
-argon2 = "0.5"
 axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 base64 = { workspace = true }

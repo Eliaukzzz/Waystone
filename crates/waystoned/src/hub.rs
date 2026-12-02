@@ -1,5 +1,9 @@
 //! Signaling hub: authenticates devices and routes messages between them.
 //!
+//! Devices are strictly partitioned by `tenant`: each tenant only sees and
+//! connects to devices in its own pool. Cross-tenant `SessionStart` attempts
+//! are refused identically to offline hosts so existence is never leaked.
+//!
 //! The hub owns no sockets. Every connection registers a [`Connection`] (a
 //! bounded outbox plus a kick switch) and the WebSocket task drains it, so the
 //! routing and session rules can be unit tested without any network.
@@ -12,11 +16,12 @@
 //! * `refresh` serializes cache refreshes so two concurrent reloads cannot
 //!   install their snapshots out of order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::Sender;
 use tokio_util::sync::CancellationToken;
@@ -84,11 +89,23 @@ pub enum ConnectionState {
     Gone,
 }
 
-/// Live state of one device, for the admin panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Live state of one connected device, for local CLI inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Presence {
+    pub tenant: String,
     pub busy: bool,
     pub rtt_ms: Option<u32>,
+}
+
+/// Summary of one active streaming session, for local CLI inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSession {
+    pub session_id: String,
+    pub tenant: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub controller_id: String,
+    pub controller_name: String,
 }
 
 /// Relay settings used to mint per-device TURN credentials.
@@ -120,17 +137,25 @@ struct Pending {
     paired: bool,
 }
 
+#[derive(Clone)]
+struct DeviceEntry {
+    tenant: String,
+    info: DeviceInfo,
+}
+
 /// One authenticated device.
 struct Peer {
     connection: u64,
+    tenant: String,
     info: DeviceInfo,
     link: Connection,
     session: Option<String>,
     rtt_ms: Option<u32>,
 }
 
-/// A session between a host and a controller.
+/// A session between a host and a controller in the same tenant.
 struct Session {
+    tenant: String,
     host: DeviceId,
     controller: DeviceId,
 }
@@ -143,7 +168,7 @@ struct HubInner {
     peers: HashMap<DeviceId, Peer>,
     sessions: HashMap<String, Session>,
     /// Cached device pool; the source of truth stays in SQLite.
-    devices: HashMap<DeviceId, DeviceInfo>,
+    devices: HashMap<DeviceId, DeviceEntry>,
 }
 
 impl HubInner {
@@ -194,16 +219,20 @@ impl HubInner {
         Some(peer)
     }
 
-    /// Every device in the pool with its live state, hosts first then by name
-    /// so the phone list does not jump around.
-    fn snapshot(&self) -> Vec<PeerState> {
+    /// Every device in `tenant`'s pool with its live state, hosts first then by
+    /// name so the phone list does not jump around.
+    fn snapshot(&self, tenant: &str) -> Vec<PeerState> {
         let mut list: Vec<PeerState> = self
             .devices
             .values()
-            .map(|device| {
-                let peer = self.peers.get(&device.id);
+            .filter(|entry| entry.tenant == tenant)
+            .map(|entry| {
+                let peer = self
+                    .peers
+                    .get(&entry.info.id)
+                    .filter(|peer| peer.tenant == tenant);
                 PeerState {
-                    device: device.clone(),
+                    device: entry.info.clone(),
                     online: peer.is_some(),
                     rtt_ms: peer.and_then(|peer| peer.rtt_ms),
                     busy: peer.is_some_and(|peer| peer.session.is_some()),
@@ -228,11 +257,11 @@ impl HubInner {
             .collect()
     }
 
-    /// Pushes the current pool to every connected device except `skip`.
-    fn broadcast(&self, skip: Option<&DeviceId>) {
-        let snapshot = self.snapshot();
+    /// Pushes `tenant`'s pool to every connected device in `tenant` except `skip`.
+    fn broadcast_tenant(&self, tenant: &str, skip: Option<&DeviceId>) {
+        let snapshot = self.snapshot(tenant);
         for (id, peer) in &self.peers {
-            if Some(id) == skip {
+            if peer.tenant != tenant || Some(id) == skip {
                 continue;
             }
             peer.link.deliver(ServerMessage::PeerUpdate {
@@ -381,9 +410,10 @@ impl Hub {
             return;
         }
         let name = inner.peers[&id].info.name.clone();
+        let tenant = inner.peers[&id].tenant.clone();
         inner.remove_peer(&id, format!("{name} went offline"));
-        info!("device {name} ({id}) disconnected");
-        inner.broadcast(None);
+        info!("device {name} ({id}) in tenant '{tenant}' disconnected");
+        inner.broadcast_tenant(&tenant, None);
     }
 
     /// Records a WebSocket ping round trip for `connection_id`.
@@ -396,27 +426,36 @@ impl Hub {
         let Some(id) = inner.authed.get(&connection_id).cloned() else {
             return;
         };
-        let Some(peer) = inner.peers.get_mut(&id) else {
-            return;
+        let (changed, tenant) = {
+            let Some(peer) = inner.peers.get_mut(&id) else {
+                return;
+            };
+            let previous = peer.rtt_ms.replace(rtt_ms);
+            (
+                rtt_changed_meaningfully(previous, rtt_ms),
+                peer.tenant.clone(),
+            )
         };
-        let previous = peer.rtt_ms.replace(rtt_ms);
-        if rtt_changed_meaningfully(previous, rtt_ms) {
-            inner.broadcast(Some(&id));
+        if changed {
+            inner.broadcast_tenant(&tenant, Some(&id));
         }
     }
 
-    /// Peers the given device may see.
+    /// Peers the given device may see (strictly within its own tenant).
     pub fn peer_list(&self, viewer: &DeviceId) -> Vec<PeerState> {
         let inner = self.lock();
-        HubInner::peer_list(&inner.snapshot(), viewer)
+        let Some(entry) = inner.devices.get(viewer) else {
+            return Vec::new();
+        };
+        HubInner::peer_list(&inner.snapshot(&entry.tenant), viewer)
     }
 
-    /// Number of connected devices, for the admin panel.
+    /// Number of connected devices across all tenants.
     pub fn connected_count(&self) -> usize {
         self.lock().peers.len()
     }
 
-    /// Live state of every connected device, for the admin panel.
+    /// Live state of every connected device, for local CLI inspection.
     pub fn presence(&self) -> HashMap<DeviceId, Presence> {
         self.lock()
             .peers
@@ -425,12 +464,49 @@ impl Hub {
                 (
                     id.clone(),
                     Presence {
+                        tenant: peer.tenant.clone(),
                         busy: peer.session.is_some(),
                         rtt_ms: peer.rtt_ms,
                     },
                 )
             })
             .collect()
+    }
+
+    /// Active sessions across all tenants, for local CLI inspection.
+    pub fn active_sessions(&self) -> Vec<ActiveSession> {
+        let inner = self.lock();
+        let mut sessions: Vec<ActiveSession> = inner
+            .sessions
+            .iter()
+            .map(|(session_id, session)| {
+                let host_name = inner
+                    .devices
+                    .get(&session.host)
+                    .map(|entry| entry.info.name.clone())
+                    .unwrap_or_else(|| session.host.as_str().to_string());
+                let controller_name = inner
+                    .devices
+                    .get(&session.controller)
+                    .map(|entry| entry.info.name.clone())
+                    .unwrap_or_else(|| session.controller.as_str().to_string());
+                ActiveSession {
+                    session_id: session_id.clone(),
+                    tenant: session.tenant.clone(),
+                    host_id: session.host.as_str().to_string(),
+                    host_name,
+                    controller_id: session.controller.as_str().to_string(),
+                    controller_name,
+                }
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.tenant
+                .cmp(&b.tenant)
+                .then_with(|| a.host_name.cmp(&b.host_name))
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        sessions
     }
 
     /// Removes a device from the pool, closing its connection and session.
@@ -445,10 +521,21 @@ impl Hub {
         Ok(true)
     }
 
+    /// Removes a tenant and all of its devices, closing live connections.
+    pub fn remove_tenant(&self, tenant: &str) -> Result<bool> {
+        if !self.store.remove_tenant(tenant)? {
+            return Ok(false);
+        }
+        info!("removed tenant '{tenant}'");
+        self.refresh_devices()?;
+        Ok(true)
+    }
+
     /// Reloads the device pool from the store.
     ///
-    /// Connected devices that are no longer in the pool are kicked; renamed or
-    /// re-paired ones pick up their new description.
+    /// Connected devices that are no longer in the pool (or moved to a
+    /// different tenant) are kicked; renamed or re-paired ones pick up their
+    /// new description.
     pub fn refresh_devices(&self) -> Result<()> {
         let _serial = self
             .refresh
@@ -456,29 +543,54 @@ impl Hub {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let devices = load_devices(&self.store)?;
         let mut inner = self.lock();
+
+        let mut affected_tenants: HashSet<String> = HashSet::new();
+        for (id, entry) in &inner.devices {
+            if devices.get(id).map(|d| (&d.tenant, &d.info)) != Some((&entry.tenant, &entry.info)) {
+                affected_tenants.insert(entry.tenant.clone());
+            }
+        }
+        for (id, entry) in &devices {
+            if inner.devices.get(id).map(|d| (&d.tenant, &d.info))
+                != Some((&entry.tenant, &entry.info))
+            {
+                affected_tenants.insert(entry.tenant.clone());
+            }
+        }
+
         inner.devices = devices;
 
-        let removed: Vec<DeviceId> = inner
+        let kick_ids: Vec<(DeviceId, &'static str)> = inner
             .peers
-            .keys()
-            .filter(|id| !inner.devices.contains_key(id))
-            .cloned()
+            .iter()
+            .filter_map(|(id, peer)| match inner.devices.get(id) {
+                None => Some((id.clone(), "this device was removed from the instance")),
+                Some(entry) if entry.tenant != peer.tenant => {
+                    Some((id.clone(), "this device moved to another user"))
+                }
+                _ => None,
+            })
             .collect();
-        for id in removed {
+
+        for (id, reason) in kick_ids {
             let name = inner.peers[&id].info.name.clone();
+            let tenant = inner.peers[&id].tenant.clone();
+            affected_tenants.insert(tenant);
             if let Some(peer) = inner.remove_peer(&id, format!("{name} was removed")) {
                 peer.link.close_with(ServerMessage::AuthRejected {
-                    reason: "this device was removed from the instance".into(),
+                    reason: reason.into(),
                 });
             }
         }
         let HubInner { peers, devices, .. } = &mut *inner;
         for (id, peer) in peers.iter_mut() {
-            if let Some(info) = devices.get(id) {
-                peer.info = info.clone();
+            if let Some(entry) = devices.get(id) {
+                peer.info = entry.info.clone();
             }
         }
-        inner.broadcast(None);
+        for tenant in affected_tenants {
+            inner.broadcast_tenant(&tenant, None);
+        }
         Ok(())
     }
 
@@ -499,18 +611,24 @@ impl Hub {
             return Ok(());
         }
 
-        let Some(role) = self.store.consume_pairing_token(token)? else {
+        let Some(consumed) = self.store.consume_pairing_token(token)? else {
             self.reject_pair(
                 connection_id,
                 "pairing token is invalid, expired or already used",
             );
             return Ok(());
         };
-        // The role comes from the token, not from the device: a phone must not
-        // be able to enroll itself as a host.
-        device.role = role;
-        self.store.upsert_device(&device)?;
-        info!("paired {} ({}) as {}", device.name, device.id, role);
+        // Role-locked tokens enforce the server-chosen role; invite tokens
+        // (`role = None`) accept the device's declared role so a single link
+        // enrolls both hosts and controllers.
+        if let Some(forced_role) = consumed.role {
+            device.role = forced_role;
+        }
+        self.store.upsert_device(&consumed.tenant, &device)?;
+        info!(
+            "paired {} ({}) as {} in tenant '{}'",
+            device.name, device.id, device.role, consumed.tenant
+        );
         self.refresh_devices()?;
 
         let mut inner = self.lock();
@@ -561,7 +679,7 @@ impl Hub {
             .lock()
             .devices
             .get(&identity.id)
-            .map(|device| device.public_key.clone())
+            .map(|entry| entry.info.public_key.clone())
         else {
             return self.reject_auth(
                 connection_id,
@@ -582,13 +700,13 @@ impl Hub {
             return self.reject_auth(connection_id, "signature verification failed".into());
         }
 
-        let (info, renamed) = {
+        let (tenant, info, renamed) = {
             let mut inner = self.lock();
             // The device may have been revoked while the signature was checked.
-            let Some(mut info) = inner
+            let Some(mut entry) = inner
                 .devices
                 .get(&identity.id)
-                .filter(|device| device.public_key == public_key)
+                .filter(|entry| entry.info.public_key == public_key)
                 .cloned()
             else {
                 drop(inner);
@@ -601,44 +719,48 @@ impl Hub {
                 // The socket closed while we were verifying.
                 return;
             };
-            let renamed = !name.is_empty() && name != info.name;
+            let renamed = !name.is_empty() && name != entry.info.name;
             if renamed {
-                info.name = name.to_string();
-                inner.devices.insert(info.id.clone(), info.clone());
+                entry.info.name = name.to_string();
+                inner.devices.insert(entry.info.id.clone(), entry.clone());
             }
 
             if let Some(previous) =
-                inner.remove_peer(&info.id, format!("{} reconnected", info.name))
+                inner.remove_peer(&entry.info.id, format!("{} reconnected", entry.info.name))
             {
                 // The new connection wins; the stale socket is told why and closed.
                 previous.link.close_with(ServerMessage::AuthRejected {
                     reason: "replaced by a newer connection from the same device".into(),
                 });
             }
-            inner.authed.insert(connection_id, info.id.clone());
+            inner.authed.insert(connection_id, entry.info.id.clone());
             inner.peers.insert(
-                info.id.clone(),
+                entry.info.id.clone(),
                 Peer {
                     connection: connection_id,
-                    info: info.clone(),
+                    tenant: entry.tenant.clone(),
+                    info: entry.info.clone(),
                     link: pending.link.clone(),
                     session: None,
                     rtt_ms: None,
                 },
             );
 
-            let peers = HubInner::peer_list(&inner.snapshot(), &info.id);
+            let peers = HubInner::peer_list(&inner.snapshot(&entry.tenant), &entry.info.id);
             pending.link.deliver(ServerMessage::AuthOk {
                 peers,
                 turn: self.mint_turn_credentials(),
             });
-            inner.broadcast(Some(&info.id));
-            (info, renamed)
+            inner.broadcast_tenant(&entry.tenant, Some(&entry.info.id));
+            (entry.tenant, entry.info, renamed)
         };
-        info!("device {} ({}) authenticated", info.name, info.id);
+        info!(
+            "device {} ({}) in tenant '{}' authenticated",
+            info.name, info.id, tenant
+        );
 
         if renamed {
-            if let Err(error) = self.store.upsert_device(&info) {
+            if let Err(error) = self.store.upsert_device(&tenant, &info) {
                 warn!("persisting the new name of {} failed: {error}", info.id);
             }
         }
@@ -701,6 +823,7 @@ impl Hub {
             return reject(&inner, "only a controller can start a session");
         }
         let controller_info = controller.info.clone();
+        let tenant = controller.tenant.clone();
 
         // One session per controller: starting a new one ends the old one.
         let previous = controller.session.clone();
@@ -713,12 +836,17 @@ impl Hub {
         }
         let refuse = |inner: &HubInner, reason: &str| {
             if previous.is_some() {
-                inner.broadcast(None);
+                inner.broadcast_tenant(&tenant, None);
             }
             reject(inner, reason);
         };
 
-        let Some(host) = inner.peers.get(&target) else {
+        // Cross-tenant targets are treated as offline so existence is never leaked.
+        let Some(host) = inner
+            .peers
+            .get(&target)
+            .filter(|peer| peer.tenant == tenant)
+        else {
             return refuse(&inner, "the host is offline");
         };
         if host.info.role != Role::Host {
@@ -740,6 +868,7 @@ impl Hub {
         inner.sessions.insert(
             session_id.clone(),
             Session {
+                tenant: tenant.clone(),
                 host: host_info.id.clone(),
                 controller: controller_info.id.clone(),
             },
@@ -750,7 +879,7 @@ impl Hub {
             }
         }
         info!(
-            "session {session_id}: {} -> {}",
+            "session {session_id} [{tenant}]: {} -> {}",
             controller_info.name, host_info.name
         );
 
@@ -768,7 +897,7 @@ impl Hub {
         inner.peers[&host_info.id]
             .link
             .deliver(accepted(true, controller_info));
-        inner.broadcast(None);
+        inner.broadcast_tenant(&tenant, None);
     }
 
     fn handle_bye(&self, connection_id: u64, session_id: &str, reason: ByeReason) {
@@ -776,16 +905,17 @@ impl Hub {
         let Some(sender) = inner.authed.get(&connection_id).cloned() else {
             return;
         };
-        let participant = inner
-            .sessions
-            .get(session_id)
-            .is_some_and(|session| session.host == sender || session.controller == sender);
-        if !participant {
-            debug!("ignoring bye for {session_id} from non-participant {sender}");
-            return;
-        }
+        let tenant = match inner.sessions.get(session_id) {
+            Some(session) if session.host == sender || session.controller == sender => {
+                session.tenant.clone()
+            }
+            _ => {
+                debug!("ignoring bye for {session_id} from non-participant {sender}");
+                return;
+            }
+        };
         inner.end_session(session_id, reason, None);
-        inner.broadcast(None);
+        inner.broadcast_tenant(&tenant, None);
     }
 
     fn relay(&self, connection_id: u64, session_id: &str, message: ServerMessage) {
@@ -810,11 +940,19 @@ impl Hub {
     }
 }
 
-fn load_devices(store: &Store) -> Result<HashMap<DeviceId, DeviceInfo>> {
+fn load_devices(store: &Store) -> Result<HashMap<DeviceId, DeviceEntry>> {
     Ok(store
         .devices()?
         .into_iter()
-        .map(|stored| (stored.info.id.clone(), stored.info))
+        .map(|stored| {
+            (
+                stored.info.id.clone(),
+                DeviceEntry {
+                    tenant: stored.tenant,
+                    info: stored.info,
+                },
+            )
+        })
         .collect())
 }
 
@@ -840,6 +978,7 @@ fn base64_decode(value: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::DEFAULT_TENANT;
     use ed25519_dalek::{Signer, SigningKey};
     use tokio::sync::mpsc::{channel, Receiver};
     use waystone_proto::device::Platform;
@@ -899,10 +1038,10 @@ mod tests {
         Socket { id, rx, kick }
     }
 
-    /// Pairs (if needed) and authenticates `device` on a fresh connection.
-    fn login(hub: &Hub, device: &TestDevice) -> Socket {
+    /// Pairs (if needed) into `tenant` and authenticates `device` on a fresh connection.
+    fn login_in(hub: &Hub, tenant: &str, device: &TestDevice) -> Socket {
         if !hub.lock().devices.contains_key(&device.info.id) {
-            hub.store.upsert_device(&device.info).unwrap();
+            hub.store.upsert_device(tenant, &device.info).unwrap();
             hub.refresh_devices().unwrap();
         }
         let mut socket = open(hub);
@@ -939,6 +1078,10 @@ mod tests {
         socket
     }
 
+    fn login(hub: &Hub, device: &TestDevice) -> Socket {
+        login_in(hub, DEFAULT_TENANT, device)
+    }
+
     fn start(hub: &Hub, socket: &Socket, host: &TestDevice) {
         hub.handle(
             socket.id,
@@ -962,6 +1105,92 @@ mod tests {
             ServerMessage::SessionAccepted { session_id, .. } => Some(session_id.clone()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn tenants_are_isolated_for_presence_and_sessions() {
+        let hub = hub();
+        let alice_host = TestDevice::new("Alice PC", Role::Host);
+        let alice_phone = TestDevice::new("Alice iPhone", Role::Controller);
+        let bob_host = TestDevice::new("Bob PC", Role::Host);
+        let bob_phone = TestDevice::new("Bob Android", Role::Controller);
+
+        let _ah = login_in(&hub, "alice", &alice_host);
+        let mut ap = login_in(&hub, "alice", &alice_phone);
+        let _bh = login_in(&hub, "bob", &bob_host);
+        let mut bp = login_in(&hub, "bob", &bob_phone);
+
+        // Neither tenant receives updates about the other tenant.
+        assert!(ap.drain().is_empty());
+        assert_eq!(hub.peer_list(&alice_phone.info.id).len(), 1);
+        assert_eq!(
+            hub.peer_list(&alice_phone.info.id)[0].device.id,
+            alice_host.info.id
+        );
+        assert_eq!(hub.peer_list(&bob_phone.info.id).len(), 1);
+        assert_eq!(
+            hub.peer_list(&bob_phone.info.id)[0].device.id,
+            bob_host.info.id
+        );
+
+        // Bob cannot start a session with Alice's host even if he knows its ID.
+        start(&hub, &bp, &alice_host);
+        let reason = bp.drain().into_iter().find_map(|msg| match msg {
+            ServerMessage::SessionRejected { reason } => Some(reason),
+            _ => None,
+        });
+        assert_eq!(reason.as_deref(), Some("the host is offline"));
+
+        // Removing Alice disconnects Alice's devices without affecting Bob.
+        assert!(hub.remove_tenant("alice").unwrap());
+        assert!(ap.kick.is_cancelled());
+        assert!(!bp.kick.is_cancelled());
+        assert_eq!(hub.connected_count(), 2);
+    }
+
+    #[test]
+    fn invite_token_enrolls_host_and_controller_with_one_token() {
+        let hub = hub();
+        let token = hub
+            .store
+            .create_pairing_token("friend", None, 2, Duration::from_secs(60))
+            .unwrap()
+            .token;
+
+        let host = TestDevice::new("Friend PC", Role::Host);
+        let phone = TestDevice::new("Friend Phone", Role::Controller);
+        let third = TestDevice::new("Extra Tablet", Role::Controller);
+
+        for (device, expect_accept) in [(&host, true), (&phone, true), (&third, false)] {
+            let mut s = open(&hub);
+            let _ = hub.challenge(s.id);
+            hub.handle(
+                s.id,
+                ClientMessage::PairRequest {
+                    token: token.clone(),
+                    device: device.info.clone(),
+                },
+            )
+            .unwrap();
+            let msgs = s.drain();
+            if expect_accept {
+                assert!(msgs
+                    .iter()
+                    .any(|m| matches!(m, ServerMessage::PairAccepted { .. })));
+            } else {
+                assert!(msgs
+                    .iter()
+                    .any(|m| matches!(m, ServerMessage::PairRejected { .. })));
+            }
+        }
+
+        let stored_host = hub.store.device(&host.info.id).unwrap().unwrap();
+        let stored_phone = hub.store.device(&phone.info.id).unwrap().unwrap();
+        assert_eq!(stored_host.tenant, "friend");
+        assert_eq!(stored_host.info.role, Role::Host);
+        assert_eq!(stored_phone.tenant, "friend");
+        assert_eq!(stored_phone.info.role, Role::Controller);
+        assert!(hub.store.device(&third.info.id).unwrap().is_none());
     }
 
     #[test]
@@ -1175,7 +1404,7 @@ mod tests {
             relay_bitrate_ceiling: Some(4_000_000),
         }));
         let host = TestDevice::new("Mac", Role::Host);
-        hub.store.upsert_device(&host.info).unwrap();
+        hub.store.upsert_device(DEFAULT_TENANT, &host.info).unwrap();
         hub.refresh_devices().unwrap();
         let mut socket = open(&hub);
         let ServerMessage::Challenge {

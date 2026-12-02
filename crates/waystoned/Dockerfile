@@ -28,7 +28,7 @@ COPY --from=build /out/waystoned /usr/local/bin/waystoned
 USER waystone
 ENV WAYSTONE_DATA_DIR=/data
 VOLUME /data
-# Panel + signaling, and STUN/TURN. Relayed allocations use extra UDP ports,
+# WSS signaling (`/ws`), and STUN/TURN. Relayed allocations use extra UDP ports,
 # which is why the README runs the container with host networking.
 EXPOSE 8443/tcp 3478/udp
 ENTRYPOINT ["waystoned"]

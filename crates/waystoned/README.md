@@ -1,7 +1,11 @@
 # waystoned
 
-The self-hosted Waystone server: admin panel and WSS signaling on `TCP 8443`,
-STUN/TURN on `UDP 3478`, state in one data directory.
+The self-hosted multi-tenant Waystone daemon: WSS signaling (`/ws`) on
+`TCP 8443`, STUN/TURN on `UDP 3478`, and all state in one data directory.
+
+There is no web admin UI or HTTP management API — all inspection and user /
+device administration happens locally through the `waystoned` CLI and a private
+Unix control socket (`<data-dir>/control.sock`, mode `0600`).
 
 ## Run with Docker
 
@@ -26,32 +30,49 @@ docker run -d --name waystoned --network host -v waystone-data:/data \
 Without `--endpoint` the daemon advertises its primary LAN IPv4 and logs the
 choice at startup.
 
-## First visit
+## Multi-tenant onboarding (one link per user)
 
-Open `https://<server>:8443/` and choose an admin password. That claim works
-once; afterwards the panel asks for the password. The panel adds devices,
-shows their pairing QR codes and removes devices (removal also disconnects
-the device).
+Each user (tenant) gets an isolated device pool: users can only see and stream
+from their own hosts.
 
-## Scriptable pairing
-
-`waystoned pair` prints a one-time pairing URI on stdout and exits. It reads
-the data directory directly, so it needs no password, only access to the data
-directory. It reuses the endpoints the running daemon advertises. Start the
-daemon once first so the instance exists.
+To onboard yourself or share the relay with a friend, mint a single shareable
+invite link (`waystone://pair?...`):
 
 ```bash
-# Docker
-docker exec waystoned waystoned pair --role host
-docker exec waystoned waystoned pair --role controller
+# Auto-creates user `bob` and prints one invite URI (5 uses, valid 24h)
+docker exec waystoned waystoned invite bob
 
-# Local
-cargo run -p waystoned -- pair --role host --data-dir /tmp/wsdata
-cargo run -p waystoned -- pair --role controller --data-dir /tmp/wsdata
+# Print a scannable terminal QR code alongside the URI
+docker exec waystoned waystoned invite bob --uses 5 --ttl 7d --qr
 ```
 
-Tokens expire after 10 minutes; set `WAYSTONE_PAIR_TTL=<seconds>` for longer
-lived development tokens.
+Send that single link to `bob`. He pastes it into `waystone-host` on his PC and
+scans/pastes the exact same link in his iOS or Android app — hosts register as
+`host`, phones/tablets register as `controller`, all inside `bob`'s isolated
+pool with zero extra configuration.
+
+For strict single-use, role-locked enrollment (default user `default`):
+
+```bash
+docker exec waystoned waystoned pair --role host
+docker exec waystoned waystoned pair --role controller --user alice --qr
+```
+
+## CLI inspection & management
+
+All commands read the data directory directly and talk to the running daemon
+over `<data-dir>/control.sock` for live presence, active sessions, and instant
+disconnection on revoke:
+
+```bash
+waystoned status                     # instance info, online counts & active sessions
+waystoned users                      # list users with device / online / token counts
+waystoned user remove bob            # delete user, devices & tokens; kicks live sockets
+waystoned devices [--user bob]       # list devices with live state & RTT
+waystoned device revoke <id-prefix>  # revoke device by ID prefix; kicks live socket
+waystoned tokens [--user bob]        # list active invite / pairing tokens
+waystoned token revoke <prefix>      # revoke an unused token
+```
 
 ## Options
 
@@ -69,5 +90,5 @@ lived development tokens.
 | `--no-turn` | `WAYSTONE_NO_TURN` | off |
 | `--hostname` | `WAYSTONE_HOSTNAMES` | extra certificate names |
 
-The data directory holds the TLS key, the TURN secret and the SQLite database
-(admin password hash, devices). Back it up and keep it private.
+The data directory holds the TLS key, the TURN secret, the SQLite database, and
+the `0600` local control socket. Back it up and keep it private.

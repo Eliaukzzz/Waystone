@@ -50,7 +50,7 @@
 
 * `crates/waystone-proto`：信令消息结构、DataChannel 二进制输入协议定义与序列化。  
 * `crates/waystone-rtc`：跨端共享的轻量 WebRTC 会话管理、自适应码率控制（ABR）与本地密钥库管理。  
-* `crates/waystoned`：自部署 All-in-One 服务端守护进程（含内嵌前端静态配对面板与内置 TURN）。  
+* `crates/waystoned`：自部署 All-in-One 多租户服务端守护进程（纯 `/ws` 信令 + 内置 TURN + 本地 CLI 管理，不暴露任何 Web 管理后台）。  
 * `host-windows/waystone-host-svc`：Rust 编写的 Windows Session 0 守护服务与桌面会话切换器。  
 * `host-windows/waystone-capture`：C++20 编写的 DXGI 零拷贝采集、GPU 色彩转换 Shader、三家显卡硬编封装及 WASAPI 音频采集。  
 * `client-flutter/waystone-app`：Flutter 跨端控制端 UI 层，以及 `android/`、`ios/` 原生硬解纹理/Surface 桥接插件。
@@ -61,19 +61,20 @@
 
 * **具体实现**：  
   1. 服务端首次启动时自动初始化本地 SQLite 数据库，生成服务端 `Ed25519` 身份密钥对与自签名 TLS 证书（同时支持挂载自有域名证书，若未配置域名则通过连接 Token 内置证书 SHA-256 指纹做证书固定 Pinning，免去客户端校校验报错）。  
-  2. 网络端口收敛为最小集合：`TCP 8443`（同时承载 Web 管理面板与 `/ws` 信令长连接）+ `UDP 3478`（承载 STUN 打洞探测与 TURN 中继流量转发）。  
-  3. Web 管理面板使用轻量静态页直接编译进 Rust 二进制，首次访问设置管理员口令后即可生成配对凭证。  
+  2. 网络端口收敛为最小集合：`TCP 8443`（**仅暴露 `/ws` 信令长连接**，不对外开放 WebUI 或 HTTP 管理接口）+ `UDP 3478`（承载 STUN 打洞探测与 TURN 中继流量转发）。  
+  3. 所有查看与运维均通过本地 CLI（`waystoned status / users / devices / tokens / invite / pair`）及仅本机可读写的 `0600` Unix Domain Socket（`<data-dir>/control.sock`）完成，撤销设备或删除租户时实时踢下线，最大化收敛公网攻击面。  
 * **交付体感效果**：  
-  用户在云主机或家里 NAS 上只需跑一条 Docker 命令并放行两个端口即可完成搭建；无需手动拷贝任何 `.pub` 公钥文件，也不会遇到自签证书无法连接的问题。
+  用户在云主机或家里 NAS 上只需跑一条 Docker 命令并放行两个端口即可完成搭建；无需配置管理员密码或暴露后台端口，也不会遇到自签证书无法连接的问题。
 
-## **3.2 扫码 / 唤醒链接一键纳管流程**
+## **3.2 多租户隔离与一键分享邀请流程**
 
 * **具体实现**：  
-  1. 用户在服务端面板点击"添加我的设备"，服务端生成有效期 10 分钟的一次性 `PairingToken`，组装为紧凑 URI：`waystone://pair?ep=host:8443&turn=host:3478&fp=<cert_sha256>&tk=<one_time_token>`，同时渲染为二维码与可复制口令串。  
-  2. Windows 被控端支持粘贴该口令串完成注册；手机/平板控制端直接调用摄像头扫码或点击链接唤醒 App。  
-  3. 客户端本地生成本机专属 `Ed25519` 密钥对，携带公钥、设备名、设备类型（Host / Controller）及 `PairingToken` 提交服务端核验。核验通过后，该设备永久加入当前实例的私有信任池，`PairingToken` 立即作废。  
+  1. 服务端以 `user`（租户）为边界隔离私有设备池（默认租户为 `default`，单人自用零配置）。每个租户仅能看到并连接自己池内的设备，跨租户发起 `SessionStart` 一律按离线处理，不泄露其他租户设备存在性。  
+  2. **一键分享邀请链接**：管理员执行 `waystoned invite <user> [--uses 5] [--ttl 24h] [--qr]` 即可自动创建租户并生成一条标准紧凑 URI：`waystone://pair?ep=host:8443&turn=host:3478&fp=<cert_sha256>&tk=<invite_token>`（支持终端直接输出二维码）。朋友收到这**同一条链接**后，可在自己的电脑被控端与手机控制端直接复用：被控端自动以 `Host` 身份纳管，手机端自动以 `Controller` 身份纳管，无需客户端新增任何账号密码或配置项。  
+  3. 如需严格单次锁角色配对，仍可使用 `waystoned pair --role <host|controller> [--user <name>] [--qr]` 签发一次性 `PairingToken`。  
+  4. 客户端本地生成本机专属 `Ed25519` 密钥对，携带公钥、设备名、设备类型（Host / Controller）及 Token 提交服务端核验。核验通过后，该设备永久加入对应租户的私有信任池。  
 * **交付体感效果**：  
-  新装手机 App 从打开到看见家里的在线电脑卡片不超过 30 秒，全程不在手机小键盘上敲任何一个 IP 地址或端口号；私有池内的控制端点击电脑卡片直接发起基于双方公钥签名的免密握手，零弹窗秒进画面。
+  分享中继给朋友只需一条命令发一条链接，朋友在电脑和手机上各自粘贴/扫码一次即可秒进自己的隔离设备池，零账号体系心智负担；管理员可随时用 `waystoned status / users / devices` 查看实时状态，或用 `waystoned user remove <user>` 一键清空并踢下线。
 
 ## **3.3 P2P 打洞优先与中继带宽保护机制**
 
