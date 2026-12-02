@@ -32,6 +32,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(embedded_payload)");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WAYSTONE_HOST_EXE");
+    println!("cargo:rerun-if-env-changed=WAYSTONE_REQUIRE_PAYLOAD");
+    println!("cargo:rerun-if-env-changed=WAYSTONE_STRICT_RESOURCES");
     for (_, path) in ICON_SIZES {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -42,9 +44,25 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
         if let Err(err) = build_windows_resources(&out_dir) {
+            if strict_resources() {
+                panic!("WAYSTONE_STRICT_RESOURCES is set but Win32 resources failed: {err}");
+            }
             println!("cargo:warning=skipping Win32 resource embedding: {err}");
         }
     }
+}
+
+/// Release builds must not silently ship an installer without icon/version info
+/// or the `requireAdministrator` manifest, so CI sets this to turn the warning
+/// into a hard failure.
+fn strict_resources() -> bool {
+    std::env::var_os("WAYSTONE_STRICT_RESOURCES").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// Guards against the empty-shell installer: `waystone-setup` happily compiles
+/// without a payload, so CI sets this to require `WAYSTONE_HOST_EXE`.
+fn require_payload() -> bool {
+    std::env::var_os("WAYSTONE_REQUIRE_PAYLOAD").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn prepare_payload(out_dir: &Path) {
@@ -63,6 +81,13 @@ fn prepare_payload(out_dir: &Path) {
         std::fs::write(&payload_path, &bytes).expect("writing waystone-host.payload");
         println!("cargo:rustc-cfg=embedded_payload");
     } else {
+        if require_payload() {
+            panic!(
+                "WAYSTONE_REQUIRE_PAYLOAD is set but WAYSTONE_HOST_EXE is unset; the installer \
+                 would be an empty shell. Build `waystone-host` first and point \
+                 WAYSTONE_HOST_EXE at its executable."
+            );
+        }
         // Placeholder so workspace checks/tests succeed without prebuilding the Windows exe.
         std::fs::write(&payload_path, b"").expect("writing placeholder payload");
     }

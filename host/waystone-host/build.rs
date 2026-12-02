@@ -10,6 +10,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=src/platform/macos/swift");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=WAYSTONE_STRICT_RESOURCES");
 
     // The Swift layer is the macOS platform; other targets have their own in
     // Rust (src/platform).
@@ -18,6 +19,9 @@ fn main() {
     if target_os == "windows" {
         let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
         if let Err(err) = embed_windows_icon(&out_dir) {
+            if strict_resources() {
+                panic!("WAYSTONE_STRICT_RESOURCES is set but the Windows icon failed: {err}");
+            }
             println!("cargo:warning=skipping Windows icon resource: {err}");
         }
         return;
@@ -97,6 +101,12 @@ fn main() {
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
+}
+
+/// Release builds must not silently ship a host exe without its icon resource, so
+/// CI sets this to turn the warning into a hard failure.
+fn strict_resources() -> bool {
+    std::env::var_os("WAYSTONE_STRICT_RESOURCES").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn embed_windows_icon(out_dir: &std::path::Path) -> Result<(), String> {

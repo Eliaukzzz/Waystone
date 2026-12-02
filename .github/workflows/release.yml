@@ -1,0 +1,143 @@
+name: Release
+
+# Builds the Windows installer for a tag and attaches it to that tag's GitHub
+# Release. Runs on `push: tags: v*` and on demand, so existing tags (v0.1.0,
+# v0.1.1) can be backfilled with assets without re-tagging.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish, e.g. v0.1.1"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  # Gate the release on the same three checks developers run locally. This stays
+  # on macOS: `waystone-host` only builds for macOS and Windows (there is no
+  # Linux platform module), and macOS also compiles the Swift capture layer.
+  gates:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  windows-installer:
+    needs: gates
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # `waystone-host` and `waystone-setup` build scripts shell out to `zig rc`
+      # to compile icon/version-info/UAC-manifest resources. Without zig they
+      # only warn and produce an exe with no icon and no requireAdministrator
+      # manifest, so the toolchain is mandatory here.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: zig is available
+        shell: bash
+        run: zig version
+
+      - name: Build waystone-host
+        shell: bash
+        env:
+          WAYSTONE_STRICT_RESOURCES: "1"
+        run: cargo build --release -p waystone-host
+
+      # The installer embeds the host executable as its payload: `build.rs` reads
+      # WAYSTONE_HOST_EXE. Building setup first would compile fine but install an
+      # empty shell, so WAYSTONE_REQUIRE_PAYLOAD makes the missing payload fatal.
+      - name: Build waystone-setup (self-contained installer)
+        shell: bash
+        env:
+          WAYSTONE_HOST_EXE: target/release/waystone-host.exe
+          WAYSTONE_REQUIRE_PAYLOAD: "1"
+          WAYSTONE_STRICT_RESOURCES: "1"
+        run: cargo build --release -p waystone-setup
+
+      - name: Verify installer actually carries the payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          host=target/release/waystone-host.exe
+          setup=target/release/waystone-setup.exe
+          for f in "$host" "$setup"; do
+            [ -s "$f" ] || { echo "::error::$f is missing or empty"; exit 1; }
+          done
+          host_bytes=$(stat -c%s "$host")
+          setup_bytes=$(stat -c%s "$setup")
+          echo "host=${host_bytes}B setup=${setup_bytes}B"
+          # The payload is embedded verbatim, so the installer can never be
+          # smaller than the host binary it ships.
+          if [ "$setup_bytes" -lt "$host_bytes" ]; then
+            echo "::error::setup exe ($setup_bytes B) is smaller than the embedded host payload ($host_bytes B) — empty shell"
+            exit 1
+          fi
+
+      - name: Stage release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          mkdir -p dist
+          cp target/release/waystone-setup.exe "dist/Waystone-Setup-${version}.exe"
+          cp target/release/waystone-host.exe "dist/waystone-host-${version}.exe"
+          ls -l dist
+
+      # `files` updates an existing release's assets in place, which is what the
+      # workflow_dispatch path needs for v0.1.0 / v0.1.1. Notes and body are left
+      # untouched so hand-written release notes survive a re-run.
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          files: |
+            dist/Waystone-Setup-*.exe
+            dist/waystone-host-*.exe
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: waystone-windows-${{ env.TAG }}
+          path: dist/*.exe
+          if-no-files-found: warn
