@@ -47,6 +47,12 @@ jobs:
           cache: pnpm
           cache-dependency-path: client-desktop/pnpm-lock.yaml
 
+      - name: Resolve preview build metadata
+        shell: bash
+        run: |
+          sha=$(git rev-parse --short HEAD)
+          echo "WAYSTONE_BUILD_SHA=${sha}" >> "$GITHUB_ENV"
+
       - name: Build waystone-host
         shell: bash
         env:

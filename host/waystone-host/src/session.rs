@@ -768,16 +768,18 @@ impl Session {
             }
             return None;
         }
-        let (video_frames, _) = self.sink.counts();
-        if let Some((kind, reason)) = startup_watchdog(
+        let (video_frames, audio_packets) = self.sink.counts();
+        if let Some((kind, detail, reason)) = startup_watchdog(
             self.started_at,
             self.connected_at,
             self.capture_started_at,
             video_frames,
+            audio_packets,
+            self.request.audio,
             Instant::now(),
         ) {
             warn!(
-                "{kind} after {:?} (connected={}, capturing={}), ending session: {:?}",
+                "{kind} after {:?} (reason={detail}, connected={}, capturing={}, video_frames={video_frames}, audio_packets={audio_packets}), ending session: {:?}",
                 self.started_at.elapsed(),
                 self.connected_at.is_some(),
                 self.capture_started_at.is_some(),
@@ -804,8 +806,10 @@ fn startup_watchdog(
     connected_at: Option<Instant>,
     capture_started_at: Option<Instant>,
     video_frames: u64,
+    audio_packets: u64,
+    audio_requested: bool,
     now: Instant,
-) -> Option<(&'static str, ByeReason)> {
+) -> Option<(&'static str, &'static str, ByeReason)> {
     if video_frames > 0 {
         return None;
     }
@@ -819,13 +823,30 @@ fn startup_watchdog(
     };
     if let Some(anchor) = media_anchor {
         if now.saturating_duration_since(anchor) > FIRST_FRAME_TIMEOUT {
-            return Some(("first-frame-timeout", ByeReason::HostError));
+            let detail = if capture_started_at.is_none() {
+                "capture-start-stalled"
+            } else if audio_packets > 0 {
+                // Media IPC is alive (audio is flowing) while video produced
+                // zero frames, pointing to a static screen / no-damage path.
+                "no-damage"
+            } else if audio_requested {
+                // Capture reported started and audio was requested, yet zero
+                // video and zero audio arrived from the capture/worker loop.
+                "worker-stalled"
+            } else {
+                "no-damage"
+            };
+            return Some(("first-frame-timeout", detail, ByeReason::HostError));
         }
     }
     // Before ICE/DTLS connects, allow a wider window for high-RTT cellular/TURN
     // paths while still preventing sessions from wedging the relay forever.
     if connected_at.is_none() && now.saturating_duration_since(started_at) > CONNECT_TIMEOUT {
-        return Some(("connect-timeout", ByeReason::NetworkTimeout));
+        return Some((
+            "connect-timeout",
+            "ice-dtls-timeout",
+            ByeReason::NetworkTimeout,
+        ));
     }
     None
 }
@@ -847,7 +868,15 @@ mod tests {
         let start = Instant::now();
         // 25s without connecting yet is still within CONNECT_TIMEOUT (45s).
         assert_eq!(
-            startup_watchdog(start, None, None, 0, start + Duration::from_secs(25)),
+            startup_watchdog(
+                start,
+                None,
+                None,
+                0,
+                0,
+                true,
+                start + Duration::from_secs(25)
+            ),
             None
         );
         // Once a frame has been produced, the startup watchdog never fires.
@@ -857,6 +886,8 @@ mod tests {
                 Some(start),
                 Some(start),
                 1,
+                0,
+                true,
                 start + CONNECT_TIMEOUT + Duration::from_secs(60)
             ),
             None
@@ -872,9 +903,15 @@ mod tests {
                 None,
                 None,
                 0,
+                0,
+                true,
                 start + CONNECT_TIMEOUT + Duration::from_millis(1)
             ),
-            Some(("connect-timeout", ByeReason::NetworkTimeout))
+            Some((
+                "connect-timeout",
+                "ice-dtls-timeout",
+                ByeReason::NetworkTimeout
+            ))
         );
         let connected = start + Duration::from_secs(12);
         assert_eq!(
@@ -883,6 +920,8 @@ mod tests {
                 Some(connected),
                 None,
                 0,
+                0,
+                true,
                 connected + FIRST_FRAME_TIMEOUT
             ),
             None
@@ -893,9 +932,15 @@ mod tests {
                 Some(connected),
                 None,
                 0,
+                0,
+                true,
                 connected + FIRST_FRAME_TIMEOUT + Duration::from_millis(1)
             ),
-            Some(("first-frame-timeout", ByeReason::HostError))
+            Some((
+                "first-frame-timeout",
+                "capture-start-stalled",
+                ByeReason::HostError
+            ))
         );
         let capturing = start + Duration::from_secs(2);
         assert_eq!(
@@ -904,9 +949,27 @@ mod tests {
                 None,
                 Some(capturing),
                 0,
+                0,
+                true,
                 capturing + FIRST_FRAME_TIMEOUT + Duration::from_millis(1)
             ),
-            Some(("first-frame-timeout", ByeReason::HostError))
+            Some((
+                "first-frame-timeout",
+                "worker-stalled",
+                ByeReason::HostError
+            ))
+        );
+        assert_eq!(
+            startup_watchdog(
+                start,
+                Some(connected),
+                Some(capturing),
+                0,
+                12,
+                true,
+                capturing + FIRST_FRAME_TIMEOUT + Duration::from_millis(1)
+            ),
+            Some(("first-frame-timeout", "no-damage", ByeReason::HostError))
         );
     }
 }

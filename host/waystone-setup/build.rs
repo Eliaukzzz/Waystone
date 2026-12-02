@@ -34,6 +34,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WAYSTONE_HOST_EXE");
     println!("cargo:rerun-if-env-changed=WAYSTONE_REQUIRE_PAYLOAD");
     println!("cargo:rerun-if-env-changed=WAYSTONE_STRICT_RESOURCES");
+    println!("cargo:rerun-if-env-changed=WAYSTONE_BUILD_SHA");
     for (_, path) in ICON_SIZES {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -147,6 +148,11 @@ fn build_windows_resources(out_dir: &Path) -> Result<(), String> {
     let manifest_path = out_dir.join("setup.manifest");
     std::fs::write(&manifest_path, manifest).map_err(|e| format!("writing manifest: {e}"))?;
 
+    let pe_version = match build_sha() {
+        Some(sha) => format!("{maj}.{min}.{pat}+{sha}"),
+        None => format!("{maj}.{min}.{pat}.0"),
+    };
+
     let rc = format!(
         r#"#define RT_MANIFEST 24
 1 ICON "waystone.ico"
@@ -167,11 +173,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Waystone"
       VALUE "FileDescription", "Waystone Host Setup"
-      VALUE "FileVersion", "{maj}.{min}.{pat}.0"
+      VALUE "FileVersion", "{pe_version}"
       VALUE "InternalName", "WaystoneSetup"
       VALUE "OriginalFilename", "WaystoneSetup.exe"
       VALUE "ProductName", "Waystone"
-      VALUE "ProductVersion", "{maj}.{min}.{pat}.0"
+      VALUE "ProductVersion", "{pe_version}"
     END
   END
   BLOCK "VarFileInfo"
@@ -199,6 +205,20 @@ END
     // MinGW/lld-link accepts compiled `.res` files directly as linker inputs.
     println!("cargo:rustc-link-arg={}", res_path.display());
     Ok(())
+}
+
+fn build_sha() -> Option<String> {
+    let raw = std::env::var("WAYSTONE_BUILD_SHA").ok()?;
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
 }
 
 /// Builds a standard multi-resolution 32-bpp RGBA Windows `.ico` file from the

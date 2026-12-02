@@ -11,6 +11,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src/platform/macos/swift");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=WAYSTONE_STRICT_RESOURCES");
+    println!("cargo:rerun-if-env-changed=WAYSTONE_BUILD_SHA");
+
+    let version_label = build_version_label();
+    println!("cargo:rustc-env=WAYSTONE_VERSION_LABEL={version_label}");
 
     // The Swift layer is the macOS platform; other targets have their own in
     // Rust (src/platform).
@@ -181,6 +185,11 @@ fn embed_windows_icon(out_dir: &std::path::Path) -> Result<(), String> {
         *parts.get(2).unwrap_or(&0),
     );
 
+    let pe_version = match build_sha() {
+        Some(sha) => format!("{maj}.{min}.{pat}+{sha}"),
+        None => format!("{maj}.{min}.{pat}.0"),
+    };
+
     let ico_path = out_dir.join("waystone.ico");
     std::fs::write(&ico_path, ico).map_err(|e| format!("writing ico: {e}"))?;
     let rc_path = out_dir.join("host.rc");
@@ -202,11 +211,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Waystone"
       VALUE "FileDescription", "Waystone Host Agent"
-      VALUE "FileVersion", "{maj}.{min}.{pat}.0"
+      VALUE "FileVersion", "{pe_version}"
       VALUE "InternalName", "waystone-host"
       VALUE "OriginalFilename", "waystone-host.exe"
       VALUE "ProductName", "Waystone"
-      VALUE "ProductVersion", "{maj}.{min}.{pat}.0"
+      VALUE "ProductVersion", "{pe_version}"
     END
   END
   BLOCK "VarFileInfo"
@@ -230,4 +239,26 @@ END
     }
     println!("cargo:rustc-link-arg={}", res_path.display());
     Ok(())
+}
+
+fn build_sha() -> Option<String> {
+    let raw = std::env::var("WAYSTONE_BUILD_SHA").ok()?;
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn build_version_label() -> String {
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
+    match build_sha() {
+        Some(sha) => format!("{version}+{sha}"),
+        None => version,
+    }
 }

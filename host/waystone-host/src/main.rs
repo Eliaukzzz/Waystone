@@ -40,7 +40,7 @@ use crate::config::{state_dir, Config, DeviceKey};
 #[derive(Parser, Debug)]
 #[command(
     name = "waystone-host",
-    version,
+    version = env!("WAYSTONE_VERSION_LABEL"),
     about = "Stream this computer to your Waystone pool"
 )]
 struct Args {
