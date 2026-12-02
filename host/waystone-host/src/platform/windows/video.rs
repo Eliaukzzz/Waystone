@@ -1294,7 +1294,31 @@ struct Encoder {
 
 impl Encoder {
     fn new(device: &ID3D11Device, luid: LUID, settings: &Settings) -> Result<Encoder> {
-        let transform = find_encoder(luid, settings.codec)?;
+        let candidates = find_encoders(luid, settings.codec)?;
+        let mut last_err = None;
+        for (name, activate) in candidates {
+            let label = name.as_deref().unwrap_or("unknown");
+            match Self::from_activate(device, &activate, settings) {
+                Ok(encoder) => {
+                    info!("encoder: {label}");
+                    return Ok(encoder);
+                }
+                Err(err) => {
+                    let _ = unsafe { activate.ShutdownObject() };
+                    warn!("skipping encoder {label}: {err:#}");
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("no usable hardware {} encoder", settings.codec)))
+    }
+
+    fn from_activate(
+        device: &ID3D11Device,
+        activate: &IMFActivate,
+        settings: &Settings,
+    ) -> Result<Encoder> {
+        let transform: IMFTransform = unsafe { activate.ActivateObject() }?;
         let attributes = unsafe { transform.GetAttributes() }?;
         let asynchronous = unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0;
         if asynchronous {
@@ -1540,9 +1564,9 @@ impl Encoder {
     }
 }
 
-/// The first hardware encoder for `codec` on the adapter that owns the
-/// display; surfaces cannot cross adapters.
-fn find_encoder(luid: LUID, codec: VideoCodec) -> Result<IMFTransform> {
+/// Hardware encoders for `codec`, ordered with any MFT whose adapter LUID
+/// matches the display adapter first, followed by remaining hardware MFTs.
+fn find_encoders(luid: LUID, codec: VideoCodec) -> Result<Vec<(Option<String>, IMFActivate)>> {
     let subtype = match codec {
         VideoCodec::H264 => MFVideoFormat_H264,
         VideoCodec::H265 => MFVideoFormat_HEVC,
@@ -1572,21 +1596,24 @@ fn find_encoder(luid: LUID, codec: VideoCodec) -> Result<IMFTransform> {
     }
     let activates = unsafe { std::slice::from_raw_parts_mut(list, count as usize) };
     let wanted = luid_bytes(luid);
-    let chosen = activates
-        .iter()
-        .flatten()
-        .find(|activate| blob(activate, &MFT_ENUM_ADAPTER_LUID).as_deref() == Some(&wanted[..]))
-        .or_else(|| activates.iter().flatten().next())
-        .cloned();
-    for activate in activates.iter_mut() {
-        drop(activate.take());
+    let mut matched = Vec::new();
+    let mut others = Vec::new();
+    for slot in activates.iter_mut() {
+        if let Some(activate) = slot.take() {
+            let entry = (friendly_name(&activate), activate);
+            if blob(&entry.1, &MFT_ENUM_ADAPTER_LUID).as_deref() == Some(&wanted[..]) {
+                matched.push(entry);
+            } else {
+                others.push(entry);
+            }
+        }
     }
     unsafe { CoTaskMemFree(Some(list as *const _)) };
-    let activate = chosen.ok_or_else(|| anyhow!("no hardware {codec} encoder"))?;
-    if let Some(name) = friendly_name(&activate) {
-        info!("encoder: {name}");
+    matched.extend(others);
+    if matched.is_empty() {
+        bail!("no hardware {codec} encoder");
     }
-    Ok(unsafe { activate.ActivateObject::<IMFTransform>() }?)
+    Ok(matched)
 }
 
 fn luid_bytes(luid: LUID) -> [u8; 8] {
