@@ -22,6 +22,10 @@ use waystone_proto::signal::{ClientMessage, ServerMessage};
 
 type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
+/// Server (`waystoned`) sends WebSocket pings every 15s and drops idle sockets
+/// after 45s; timing out reads here turns half-open TCP drops into reconnects.
+const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// A connected and authenticated signaling socket.
 pub struct Signal {
     socket: Socket,
@@ -70,7 +74,10 @@ impl Signal {
     /// Waits for the next server message.
     pub async fn next_message(&mut self) -> Result<ServerMessage> {
         loop {
-            match self.socket.next().await {
+            let next = tokio::time::timeout(READ_IDLE_TIMEOUT, self.socket.next())
+                .await
+                .map_err(|_| anyhow!("signaling read timed out after {READ_IDLE_TIMEOUT:?}"))?;
+            match next {
                 Some(Ok(Message::Text(text))) => {
                     let message = ServerMessage::from_json(&text)
                         .with_context(|| format!("unexpected server message: {text}"))?;
@@ -78,6 +85,12 @@ impl Signal {
                 }
                 Some(Ok(Message::Close(frame))) => {
                     return Err(anyhow!("server closed the channel: {frame:?}"))
+                }
+                Some(Ok(Message::Ping(_))) => {
+                    self.socket
+                        .flush()
+                        .await
+                        .context("flushing websocket pong")?;
                 }
                 Some(Ok(_)) => continue,
                 Some(Err(error)) => return Err(anyhow!("signaling socket error: {error}")),
@@ -198,5 +211,10 @@ mod tests {
     fn accepts_uppercase_fingerprints() {
         // The pairing URI renders lowercase, but a hand typed pin may not.
         assert!(pinned_client_config(&"A".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn idle_timeout_covers_server_ping_interval() {
+        assert!(READ_IDLE_TIMEOUT >= std::time::Duration::from_secs(45));
     }
 }
